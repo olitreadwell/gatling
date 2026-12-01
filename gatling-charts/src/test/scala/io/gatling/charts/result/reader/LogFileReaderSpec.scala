@@ -23,11 +23,15 @@ import java.nio.file.Files
 
 import scala.util.Using
 
-import io.gatling.charts.stats.{ LogFileData, LogFileReader }
+import io.gatling.charts.stats.{ GeneralStats, Group, GroupStatsPath, LogFileData, LogFileReader, RequestStatsPath }
+import io.gatling.commons.stats.Status
+import io.gatling.commons.stats.assertion._
 import io.gatling.commons.util.GatlingVersion
 import io.gatling.core.config.ConfigKeys._
 import io.gatling.core.config.GatlingConfiguration
 import io.gatling.core.stats.writer.LogFileDataWriter
+import io.gatling.shared.model.assertion.{ AssertionResult, AssertionStatsRepository, AssertionValidator }
+import io.gatling.shared.model.slo.{ AssertionToSlo, SloEvaluator, SloResult }
 
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
@@ -139,5 +143,64 @@ class LogFileReaderSpec extends AnyFlatSpecLike with Matchers {
       charting.indicators.HigherBound -> 5000
     )
     fileData.numberOfRequestInResponseTimeRanges(None, None).highCount shouldBe 0
+  }
+
+  // The assertion validator reads the same stats through the assertion repository it was written for.
+  private def assertionRepository(fileData: LogFileData): AssertionStatsRepository = {
+    def toStats(stats: GeneralStats): AssertionStatsRepository.Stats =
+      AssertionStatsRepository.Stats(stats.min, stats.max, stats.count, stats.mean, stats.stdDev, stats.percentile, stats.meanRequestsPerSec)
+
+    new AssertionStatsRepository {
+      override def allRequestPaths(): List[AssertionStatsRepository.StatsPath.Request] =
+        fileData.statsPaths.collect { case RequestStatsPath(request, group) =>
+          AssertionStatsRepository.StatsPath.Request(group.map(_.hierarchy).getOrElse(Nil), request)
+        }
+
+      override def findPathByParts(parts: List[String]): Option[AssertionStatsRepository.StatsPath] =
+        fileData.statsPaths.collectFirst {
+          case RequestStatsPath(request, group) if group.map(_.hierarchy).getOrElse(Nil) ::: request :: Nil == parts =>
+            AssertionStatsRepository.StatsPath.Request(group.map(_.hierarchy).getOrElse(Nil), request)
+          case GroupStatsPath(group) if group.hierarchy == parts => AssertionStatsRepository.StatsPath.Group(group.hierarchy)
+        }
+
+      override def requestGeneralStats(group: List[String], request: Option[String], status: Option[Status]): Option[AssertionStatsRepository.Stats] =
+        fileData.requestGeneralStats(request, Option.when(group.nonEmpty)(Group(group)), status).map(toStats)
+
+      override def groupCumulatedResponseTimeGeneralStats(group: List[String], status: Option[Status]): Option[AssertionStatsRepository.Stats] =
+        fileData.groupCumulatedResponseTimeGeneralStats(Group(group), status).map(toStats)
+    }
+  }
+
+  it should "give the SLOs of assertions the same results as the assertions" in {
+    val fileData = logFileData()
+    val repository = assertionRepository(fileData)
+    val requestPaths = repository.allRequestPaths().map(path => AssertionPath.Details(path.group ::: path.request :: Nil))
+    val groupPaths = fileData.statsPaths.collect { case GroupStatsPath(group) => AssertionPath.Details(group.hierarchy) }
+    val paths = AssertionPath.Global :: AssertionPath.ForAll :: AssertionPath.Details(List("unknown")) :: requestPaths ::: groupPaths
+    val targets = List(
+      Target.Count(CountMetric.FailedRequests),
+      Target.Percent(CountMetric.SuccessfulRequests),
+      Target.Time(TimeMetric.ResponseTime, Stat.Percentile(95)),
+      Target.MeanRequestsPerSecond
+    )
+    val assertions = for {
+      path <- paths
+      target <- targets
+    } yield Assertion(path, target, Condition.Lt(1000))
+
+    val legacy = assertions.map(assertion =>
+      new AssertionValidator(repository).validateAssertions(List(assertion)).map {
+        case AssertionResult.Resolved(_, success, actualValue) => Right(actualValue -> success)
+        case AssertionResult.ResolutionError(_, _)             => Left("unresolved")
+      }
+    )
+    val mappedSlos = assertions.map(AssertionToSlo.toSlo)
+    val slos = SloEvaluator.evaluate(mappedSlos, fileData.fetch(SloEvaluator.queries(mappedSlos))).map {
+      case SloResult.Evaluated(_, results) => results.map(result => Right(result.actualValue -> result.isMet))
+      case SloResult.Unresolved(_, _)      => List(Left("unresolved"))
+      case SloResult.NotEvaluated(slo)     => fail(s"$slo is not evaluated")
+    }
+
+    slos shouldBe legacy
   }
 }

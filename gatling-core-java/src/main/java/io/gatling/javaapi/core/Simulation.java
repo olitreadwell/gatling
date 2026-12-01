@@ -38,8 +38,9 @@ import scala.Option;
 public abstract class Simulation {
 
   private List<PopulationBuilder> _populationBuilders = new ArrayList<>();
-  private Map<Class<? extends Protocol>, Protocol> _globalProtocols = new HashMap<>();
-  private List<Assertion> _assertions = new ArrayList<>();
+  private final Map<Class<? extends Protocol>, Protocol> _globalProtocols = new HashMap<>();
+  private final List<Assertion> _assertions = new ArrayList<>();
+  private final List<Slo> _slos = new ArrayList<>();
   private Duration _maxDuration;
   private PauseType _globalPauseType = PauseType.Constant;
   private List<ThrottleStep> _globalThrottleSteps = new ArrayList<>();
@@ -87,7 +88,8 @@ public abstract class Simulation {
     private SetUp() {}
 
     /**
-     * Define the desired protocol configurations
+     * Add protocol configurations. A protocol replaces the one of the same type that a previous
+     * call set.
      *
      * @param protocols the protocols
      * @return the same mutated setup instance
@@ -97,37 +99,63 @@ public abstract class Simulation {
     }
 
     /**
-     * Define the desired protocol configurations
+     * Add protocol configurations. A protocol replaces the one of the same type that a previous
+     * call set.
      *
      * @param protocols the protocols
      * @return the same mutated setup instance
      */
     public @NonNull SetUp protocols(@NonNull List<ProtocolBuilder> protocols) {
-      _globalProtocols =
+      _globalProtocols.putAll(
           protocols.stream()
               .map(ProtocolBuilder::protocol)
-              .collect(Collectors.toMap(Protocol::getClass, Function.identity()));
+              .collect(Collectors.toMap(Protocol::getClass, Function.identity())));
       return this;
     }
 
     /**
-     * Define the desired assertions
+     * Add assertions to the run. Each call adds to the assertions of the previous calls.
      *
      * @param assertions the assertions
      * @return the same mutated setup instance
+     * @deprecated since 3.17.0, use {@link #slos(Slo...)} instead
      */
+    @Deprecated
     public @NonNull SetUp assertions(@NonNull Assertion... assertions) {
       return assertions(Arrays.asList(assertions));
     }
 
     /**
-     * Define the desired assertions
+     * Add assertions to the run. Each call adds to the assertions of the previous calls.
      *
      * @param assertions the assertions
      * @return the same mutated setup instance
+     * @deprecated since 3.17.0, use {@link #slos(List)} instead
      */
+    @Deprecated
     public @NonNull SetUp assertions(@NonNull List<Assertion> assertions) {
-      _assertions = assertions;
+      _assertions.addAll(assertions);
+      return this;
+    }
+
+    /**
+     * Add service level objectives to the run. Each call adds to the SLOs of the previous calls.
+     *
+     * @param slos the SLOs, built from {@link Slo}
+     * @return the same mutated setup instance
+     */
+    public @NonNull SetUp slos(@NonNull Slo... slos) {
+      return slos(Arrays.asList(slos));
+    }
+
+    /**
+     * Add service level objectives to the run. Each call adds to the SLOs of the previous calls.
+     *
+     * @param slos the SLOs, built from {@link Slo}
+     * @return the same mutated setup instance
+     */
+    public @NonNull SetUp slos(@NonNull List<Slo> slos) {
+      _slos.addAll(slos);
       return this;
     }
 
@@ -273,6 +301,7 @@ public abstract class Simulation {
             .toList(),
         toScalaMap(_globalProtocols),
         toScalaSeq(_assertions.stream().map(Assertion::asScala).collect(Collectors.toList())),
+        toScalaSeq(_slos.stream().map(Slo::asScala).collect(Collectors.toList())),
         Option.apply(_maxDuration).map(Converters::toScalaDuration),
         _globalPauseType.asScala(),
         toScalaSeq(

@@ -18,11 +18,14 @@ package io.gatling.core.compile
 
 import java.io.ByteArrayInputStream
 
+import scala.annotation.nowarn
 import scala.concurrent.duration._
 
 import io.gatling.core.Predef._
 import io.gatling.core.feeder.Record
 
+// Tests the assertion API, deprecated since 3.17.0.
+@nowarn("cat=deprecation")
 class CoreCompileTest extends Simulation {
   // execs
   private val chain1 = exec(session => session)
@@ -429,6 +432,17 @@ class CoreCompileTest extends Simulation {
       global.allRequests.percent.is(5.5),
       forAll.allRequests.count.is(5L),
       details("group" / "request").allRequests.count.is(5L)
+    )
+    .slos(
+      Slo.requests.errorRatio.lt(1),
+      Slo.forEachRequest.responseTime.percentile(95).lt(500),
+      Slo.request("group", "request").count.gte(10),
+      Slo.group("group").duration.percentile(95).lt(8000),
+      Slo.forEachGroup.activeTime.max.lte(2500),
+      Slo.requests.errorRatio.lt(5).per(10.seconds).compliance(95),
+      Slo.requests.responseTime.percentile(75).lt(2500).per(1.minute).compliance(90),
+      Slo.forEachRequest.responseTime.mean.between(1, 100),
+      Slo.requests.throughput.in(1, 2)
     )
     .maxDuration(1)
     .maxDuration(1.second)

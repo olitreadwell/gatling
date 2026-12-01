@@ -11,7 +11,7 @@ object Dependencies {
   private def scalaReflect(version: String)  = "org.scala-lang"                % "scala-reflect"               % version % Provided
   private val scalaParserCombinators         = "org.scala-lang.modules"       %% "scala-parser-combinators"    % "2.5.0"
   private val gatlingSharedCli               = "io.gatling"                    % "gatling-shared-cli"          % "0.1.0"
-  private val gatlingSharedModel             = "io.gatling"                   %% "gatling-shared-model"        % "0.2.0"
+  private val gatlingSharedModel             = "io.gatling"                   %% "gatling-shared-model"        % "0.7.0"
   private val gatlingSharedUtil              = "io.gatling"                   %% "gatling-shared-util"         % "0.1.0"
   private val nettyHttp                      = "io.netty"                      % "netty-codec-http"            % "4.2.21.Final"
   private val nettyBuffer                    = nettyHttp.withName("netty-buffer")
@@ -42,7 +42,7 @@ object Dependencies {
   private val jspecify                       = "org.jspecify"                  % "jspecify"                    % "1.0.1"
   private val lagarto                        = "io.gatling"                    % "jodd-lagarto"                % "6.1.0"
   private val logback                        = "ch.qos.logback"                % "logback-classic"             % "1.6.8"
-  private val pebble                         = "io.pebbletemplates"            % "pebble"                      % "4.1.3"
+  private val pebble                         = "io.pebbletemplates"            % "pebble"                      % "4.2.0"
   private val redisClient                    = "net.debasishg"                %% "redisclient"                 % "3.42"
   private val saxon                          = "net.sf.saxon"                  % "Saxon-HE"                    % "12.10"
   private val scalaLogging                   = "com.typesafe.scala-logging"   %% "scala-logging"               % "3.9.6"
@@ -60,7 +60,7 @@ object Dependencies {
 
   // Recorder dependencies
   private val scalaSwing                     = "org.scala-lang.modules"       %% "scala-swing"                 % "3.0.0"
-  private val bouncyCastle                   = "io.gatling"                    % "gatling-recorder-bc-shaded"  % "1.85.0"
+  private val bouncyCastle                   = "io.gatling"                    % "gatling-recorder-bc-shaded"  % "1.87.0"
 
   // Test dependencies
   private val activemqBroker                 = "org.apache.activemq"           % "activemq-broker"             % "6.4.0"        % Test
@@ -70,7 +70,7 @@ object Dependencies {
   private val junitEngine                    = junit.withName("junit-jupiter-engine")
   private val junitPlatformLauncher          = "org.junit.platform"            % "junit-platform-launcher"     % junit.revision % Test
   private val jupiterInterface               = "com.github.sbt.junit"          % "jupiter-interface"           % "0.20.0"       % Test
-  private val mockitoCore                    = "org.mockito"                   % "mockito-core"                % "5.24.0"       % Test
+  private val mockitoCore                    = "org.mockito"                   % "mockito-core"                % "5.25.0"       % Test
   private val scalaCheck                     = "org.scalacheck"               %% "scalacheck"                  % "1.20.0"       % Test
   private val scalaTest                      = "org.scalatest"                %% "scalatest"                   % "3.2.20"       % Test
   private val scalaTestScalacheck            = "org.scalatestplus"            %% "scalacheck-1-20"             % "3.2.20.0"     % Test

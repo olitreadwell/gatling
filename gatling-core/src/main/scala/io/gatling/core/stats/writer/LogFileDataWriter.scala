@@ -25,8 +25,8 @@ import java.nio.file.Path
 import scala.jdk.CollectionConverters.MapHasAsScala
 
 import io.gatling.commons.stats.OK
-import io.gatling.commons.stats.assertion.Assertion
 import io.gatling.core.config.GatlingFiles.simulationLogDirectory
+import io.gatling.shared.model.slo.Slo
 
 import com.typesafe.scalalogging.StrictLogging
 
@@ -132,15 +132,15 @@ abstract class DataWriterMessageSerializer[T](writer: BufferedFileChannelWriter,
 }
 
 final class RunMessageSerializer(writer: BufferedFileChannelWriter)
-    extends DataWriterMessageSerializer[(RunMessage, Seq[Assertion], ju.Map[String, Int])](writer, RecordHeader.Run.value) {
+    extends DataWriterMessageSerializer[(RunMessage, Seq[Slo], ju.Map[String, Int])](writer, RecordHeader.Run.value) {
 
   // WARNING do not remove or serialization will happen with a wrong format
-  import io.gatling.shared.model.assertion.AssertionPicklers._
+  import io.gatling.shared.model.slo.SloPicklers._
 
   import boopickle.Default._
 
-  override protected def serialize0(init: (RunMessage, Seq[Assertion], ju.Map[String, Int])): Unit = {
-    val (runMessage, assertions, scenarios) = init
+  override protected def serialize0(init: (RunMessage, Seq[Slo], ju.Map[String, Int])): Unit = {
+    val (runMessage, slos, scenarios) = init
     import runMessage._
     writer.writeString(gatlingVersion)
     writer.writeString(simulationClassName)
@@ -148,9 +148,9 @@ final class RunMessageSerializer(writer: BufferedFileChannelWriter)
     writer.writeString(runDescription)
     writer.writeInt(scenarios.size)
     scenarios.asScala.toSeq.sortBy(_._2).map(_._1).foreach(writer.writeString)
-    writer.writeInt(assertions.size)
-    assertions.foreach { assertion =>
-      val byteBuffer = Pickle.intoBytes(assertion)
+    writer.writeInt(slos.size)
+    slos.foreach { slo =>
+      val byteBuffer = Pickle.intoBytes(slo)
       writer.writeByteBuffer(byteBuffer)
     }
   }
@@ -219,7 +219,7 @@ private[gatling] object LogFileDataWriter {
   def apply(
       runMessage: RunMessage,
       scenarios: Seq[ShortScenarioDescription],
-      assertions: Seq[Assertion],
+      slos: Seq[Slo],
       resultsDirectory: Path
   ): LogFileDataWriter = {
     StringInternals.checkAvailability()
@@ -235,7 +235,7 @@ private[gatling] object LogFileDataWriter {
     new LogFileDataWriter(
       runMessage,
       scenariosMap,
-      assertions,
+      slos,
       writer
     )
   }
@@ -244,12 +244,12 @@ private[gatling] object LogFileDataWriter {
 private[gatling] final class LogFileDataWriter private (
     runMessage: RunMessage,
     scenariosMap: ju.HashMap[String, Int],
-    assertions: Seq[Assertion],
+    slos: Seq[Slo],
     writer: BufferedFileChannelWriter
 ) extends DataWriter[FileData]("file-data-writer") {
 
   override def onInit(): FileData = {
-    new RunMessageSerializer(writer).serialize(runMessage, assertions, scenariosMap)
+    new RunMessageSerializer(writer).serialize(runMessage, slos, scenariosMap)
 
     new FileData(
       new UserMessageSerializer(writer, runMessage.start, scenariosMap),
