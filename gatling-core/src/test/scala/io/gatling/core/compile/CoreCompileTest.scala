@@ -91,6 +91,10 @@ class CoreCompileTest extends Simulation {
     .feed(separatedValues("foo", '|').headers("foo", "bar"))
     .feed(csv("foo").random.unzip.shard.headers("foo", "bar"))
     .feed(csv("foo").headers("foo", "bar").random.unzip.shard.transform { case (_, value) => value })
+    .feed(csv("foo").perUser)
+    .feed(csv("foo").shuffle.perUser.unzip.shard.headers("foo", "bar"))
+    .feed(jsonFile("foo").circular.perUser)
+    .feed(IndexedSeq(Map.empty[String, Any]).perUser.random)
     .feed(jsonFile("foo"))
     .feed(jsonlFile("foo"))
     .feed(jsonUrl("foo"))
@@ -439,8 +443,8 @@ class CoreCompileTest extends Simulation {
       Slo.request("group", "request").count.gte(10),
       Slo.group("group").duration.percentile(95).lt(8000),
       Slo.forEachGroup.activeTime.max.lte(2500),
-      Slo.requests.errorRatio.lt(5).per(10.seconds).compliance(95),
-      Slo.requests.responseTime.percentile(75).lt(2500).per(1.minute).compliance(90),
+      Slo.requests.errorRatio.lt(5).inEveryMinute,
+      Slo.requests.responseTime.percentile(75).lt(2500).inPercentOfMinutes(90),
       Slo.forEachRequest.responseTime.mean.between(1, 100),
       Slo.requests.throughput.in(1, 2)
     )

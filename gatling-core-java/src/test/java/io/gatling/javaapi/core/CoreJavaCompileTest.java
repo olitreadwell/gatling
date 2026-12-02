@@ -93,6 +93,10 @@ public class CoreJavaCompileTest extends Simulation {
               feed(separatedValues("foo", '|').headers("foo", "bar")),
               feed(csv("foo").random().unzip().shard().headers("foo", "bar")),
               feed(csv("foo").headers("foo", "bar").random().unzip().shard()),
+              feed(csv("foo").perUser()),
+              feed(csv("foo").shuffle().perUser().unzip().shard().headers("foo", "bar")),
+              feed(jsonFile("foo").circular().perUser()),
+              feed(listFeeder(List.of(new HashMap<>())).perUser().random()),
               feed(jsonFile("foo")),
               feed(jsonlFile("foo")),
               feed(jsonUrl("foo")),
@@ -427,13 +431,8 @@ public class CoreJavaCompileTest extends Simulation {
             Slo.request("group", "request").count().gte(10),
             Slo.group("group").duration().percentile(95).lt(8000),
             Slo.forEachGroup().activeTime().max().lte(2500),
-            Slo.requests().errorRatio().lt(5).per(Duration.ofSeconds(10)).compliance(95),
-            Slo.requests()
-                .responseTime()
-                .percentile(75)
-                .lt(2500)
-                .per(Duration.ofMinutes(1))
-                .compliance(90),
+            Slo.requests().errorRatio().lt(5).inEveryMinute(),
+            Slo.requests().responseTime().percentile(75).lt(2500).inPercentOfMinutes(90),
             Slo.forEachRequest().responseTime().mean().between(1, 100),
             Slo.requests().throughput().in(1, 2),
             Slo.requests().throughput().within(1, 2),
