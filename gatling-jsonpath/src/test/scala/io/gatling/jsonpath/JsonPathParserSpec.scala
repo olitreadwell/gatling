@@ -24,10 +24,42 @@ import org.scalatest.matchers.{ MatchResult, Matcher }
 import org.scalatest.matchers.should.Matchers
 
 class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers {
-  "Fast string replacement" should "work as expected" in {
-    fastReplaceAll("foo", "f", "b") shouldBe "boo"
-    fastReplaceAll("foobarqix", "bar", "B") shouldBe "fooBqix"
-    fastReplaceAll("foo-foo-foo-bar-foo", "foo", "f") shouldBe "f-f-f-bar-f"
+  "Escape sequences" should "be decoded" in {
+    unescape("foo", '\'') shouldBe Right("foo")
+    unescape("""a\b\f\n\r\t\/\\z""", '\'') shouldBe Right("a\b\f\n\r\t/\\z")
+    unescape("""I\'m""", '\'') shouldBe Right("I'm")
+    unescape("""say \"hi\"""", '"') shouldBe Right("say \"hi\"")
+    unescape("\\u0041\\u00e9", '\'') shouldBe Right("Aé")
+    unescape("\\uD83D\\uDE00", '\'') shouldBe Right("\uD83D\uDE00")
+  }
+
+  they should "be rejected when invalid" in {
+    unescape("""\"""", '\'') shouldBe a[Left[_, _]]
+    unescape("""\'""", '"') shouldBe a[Left[_, _]]
+    unescape("""\x""", '\'') shouldBe Left("Invalid escape sequence \\x")
+    unescape("\\u004", '\'') shouldBe Left("Invalid escape sequence \\u004: \\u must be followed by 4 hexadecimal digits")
+    unescape("\\u+041", '\'') shouldBe a[Left[_, _]]
+    unescape("\\uD83D", '\'') shouldBe a[Left[_, _]]
+    unescape("\\uD83Dx", '\'') shouldBe a[Left[_, _]]
+    unescape("\\uDE00", '\'') shouldBe Left("Invalid escape sequence \\uDE00: a low surrogate must follow a high surrogate")
+    unescape("""\""", '\'') shouldBe a[Left[_, _]]
+  }
+
+  "Control characters" should "be rejected in strings unless escaped" in {
+    unescape("a\tb", '\'') shouldBe Left("Control character U+0009 must be escaped in strings, eg \\n or \\u000A for a line feed")
+    unescape("a\nb", '\'') shouldBe a[Left[_, _]]
+    unescape("\u0000", '\'') shouldBe a[Left[_, _]]
+    unescape("\\t", '\'') shouldBe Right("\t")
+    unescape("\\u001F", '\'') shouldBe Right("\u001F")
+    JsonPath.compile("$['a\nb']") shouldBe Symbol("left")
+    JsonPath.compile("$[?@.a == 'a\tb']") shouldBe Symbol("left")
+    JsonPath.compile("$['a\\nb']") shouldBe Symbol("right")
+  }
+
+  they should "be rejected in names in the dot notation" in {
+    JsonPath.compile("$.a\u0001b") shouldBe Symbol("left")
+    JsonPath.compile("$.a\u001Fb") shouldBe Symbol("left")
+    JsonPath.compile("$[?@.a\u0000b]") shouldBe Symbol("left")
   }
 
   "Field parsing" should "work with standard names" in {
@@ -57,6 +89,7 @@ class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers 
 
   it should "support single quoted fields" in {
     parse(fieldAccessors, "['foo']") should beParsedAs(Field("foo"))
+    parse(fieldAccessors, "['']") should beParsedAs(Field(""))
     parse(fieldAccessors, """['I\'m happy']""") should beParsedAs(Field("I'm happy"))
   }
 
@@ -68,8 +101,10 @@ class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers 
 
   it should "support the 'any fields' syntax" in {
     parse(fieldAccessors, ".*") should beParsedAs(AnyField)
-    parse(fieldAccessors, "['*']") should beParsedAs(AnyField)
-    parse(fieldAccessors, """["*"]""") should beParsedAs(AnyField)
+    parse(fieldAccessors, "[*]") should beParsedAs(AnyField)
+    // quoted, it's a name
+    parse(fieldAccessors, "['*']") should beParsedAs(Field("*"))
+    parse(fieldAccessors, """["*"]""") should beParsedAs(Field("*"))
   }
 
   "Array parsing" should "work with random array accessors" in {
@@ -97,17 +132,17 @@ class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers 
 
   it should "work with array access on the root object" in {
     new JsonPathParser().parse("$[1]").get should be(RootNode :: ArrayRandomAccess(List(1)) :: Nil)
-    new JsonPathParser().parse("$[*]").get should be(RootNode :: ArraySlice.All :: Nil)
+    new JsonPathParser().parse("$[*]").get should be(RootNode :: AnyField :: Nil)
   }
 
   it should "work with array access on fields" in {
     parse(pathSequence, ".foo[1]").get should be(Field("foo") :: ArrayRandomAccess(List(1)) :: Nil)
-    parse(pathSequence, ".ñ1çölå$[*]").get should be(Field("ñ1çölå$") :: ArraySlice.All :: Nil)
+    parse(pathSequence, ".ñ1çölå$[*]").get should be(Field("ñ1çölå$") :: AnyField :: Nil)
   }
 
   it should "work with array access on subscript fields" in {
     parse(pathSequence, "['foo'][1]").get should be(Field("foo") :: ArrayRandomAccess(List(1)) :: Nil)
-    parse(pathSequence, "['ñ1çölå$'][*]").get should be(Field("ñ1çölå$") :: ArraySlice.All :: Nil)
+    parse(pathSequence, "['ñ1çölå$'][*]").get should be(Field("ñ1çölå$") :: AnyField :: Nil)
   }
 
   "Dot fields" should "get parsed properly" in {
@@ -154,7 +189,7 @@ class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers 
         RootNode,
         Field("store"),
         Field("book"),
-        ArraySlice.All,
+        AnyField,
         Field("author")
       )
     )
@@ -164,8 +199,14 @@ class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers 
     shouldParse("$..*", List(RootNode, RecursiveAnyField))
     shouldParse("$.*", List(RootNode, AnyField))
     shouldParse("$..book[2]", List(RootNode, RecursiveField("book"), ArrayRandomAccess(List(2))))
-    shouldParse("$.book[*]", List(RootNode, Field("book"), ArraySlice.All))
-    shouldParse("$..book[*]", List(RootNode, RecursiveField("book"), ArraySlice.All))
+    shouldParse("$.book[*]", List(RootNode, Field("book"), AnyField))
+    shouldParse("$..book[*]", List(RootNode, RecursiveField("book"), AnyField))
+    shouldParse("$..['book']", List(RootNode, RecursiveField("book")))
+    shouldParse("$..['book','bicycle']", List(RootNode, RecursiveMultiField(List("book", "bicycle"))))
+    shouldParse("$..[*]", List(RootNode, RecursiveAnyField))
+    shouldParse("$..[0]", List(RootNode, RecursiveArrayAccess(ArrayRandomAccess(List(0)))))
+    shouldParse("$..[0,-1]", List(RootNode, RecursiveArrayAccess(ArrayRandomAccess(List(0, -1)))))
+    shouldParse("$..[1:3]", List(RootNode, RecursiveArrayAccess(ArraySlice(Some(1), Some(3), 1))))
     shouldParse(
       "$.store['store']..book['book'][0].title..title['title'].*..*.book[*]..book[*]",
       List(
@@ -181,9 +222,9 @@ class JsonPathParserSpec extends AnyFlatSpec with Matchers with ParsingMatchers 
         AnyField,
         RecursiveAnyField,
         Field("book"),
-        ArraySlice.All,
+        AnyField,
         RecursiveField("book"),
-        ArraySlice.All
+        AnyField
       )
     )
   }

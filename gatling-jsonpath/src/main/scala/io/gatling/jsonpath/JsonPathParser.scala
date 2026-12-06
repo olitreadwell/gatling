@@ -16,6 +16,7 @@
 
 package io.gatling.jsonpath
 
+import scala.annotation.tailrec
 import scala.util.parsing.combinator.RegexParsers
 
 import io.gatling.jsonpath.AST._
@@ -27,42 +28,120 @@ import io.gatling.shared.util.StringBuilderPool
 private[jsonpath] object JsonPathParser extends RegexParsers {
   private val stringBuilderPool = new StringBuilderPool
 
-  private[jsonpath] def fastReplaceAll(text: String, replaced: String, replacement: String): String = {
-    var end = text.indexOf(replaced)
-    if (end == -1) {
-      text
+  private def hexChar(text: String, start: Int): Option[Char] =
+    if (start + 4 <= text.length && (start until start + 4).forall(i => Character.digit(text.charAt(i), 16) != -1)) {
+      Some(Integer.parseInt(text.substring(start, start + 4), 16).toChar)
     } else {
-      var start = 0
-      val replacedLength = replaced.length
-      val buf = stringBuilderPool.get()
-      while (end != -1) {
-        buf.append(text, start, end).append(replacement)
-        start = end + replacedLength
-        end = text.indexOf(replaced, start)
-      }
-      buf.append(text, start, text.length).toString
+      None
     }
-  }
+
+  /**
+   * Decode the escape sequences of the content of a quoted string, as defined by RFC 9535 §2.3.1.1: `\b`, `\f`, `\n`, `\r`, `\t`, `\/`, `\\`, `\uXXXX`
+   * (surrogate pairs being 2 consecutive `\uXXXX`) and the escaped quote.
+   *
+   * @param text
+   *   the content of the quoted string, without the quotes
+   * @param quote
+   *   the quote character, the only one that can be escaped on top of the others
+   * @return
+   *   the decoded content, or an error message if an escape sequence is invalid or if it contains a control character (U+0000 to U+001F), which must be escaped
+   */
+  private[jsonpath] def unescape(text: String, quote: Char): Either[String, String] =
+    text.find(_ < ' ') match {
+      case Some(c) => Left(f"Control character U+${c.toInt}%04X must be escaped in strings, eg \\n or \\u000A for a line feed")
+      case _       => unescapeSequences(text, quote)
+    }
+
+  private def unescapeSequences(text: String, quote: Char): Either[String, String] =
+    if (text.indexOf('\\') == -1) {
+      Right(text)
+    } else {
+      val sb = stringBuilderPool.get()
+
+      @tailrec
+      def loop(i: Int): Either[String, String] =
+        if (i == text.length) {
+          Right(sb.toString)
+        } else if (text.charAt(i) != '\\') {
+          sb.append(text.charAt(i))
+          loop(i + 1)
+        } else if (i + 1 == text.length) {
+          Left("Invalid escape sequence at the end of a string")
+        } else {
+          text.charAt(i + 1) match {
+            case 'b'             => sb.append('\b'); loop(i + 2)
+            case 'f'             => sb.append('\f'); loop(i + 2)
+            case 'n'             => sb.append('\n'); loop(i + 2)
+            case 'r'             => sb.append('\r'); loop(i + 2)
+            case 't'             => sb.append('\t'); loop(i + 2)
+            case '/'             => sb.append('/'); loop(i + 2)
+            case '\\'            => sb.append('\\'); loop(i + 2)
+            case c if c == quote => sb.append(quote); loop(i + 2)
+            case 'u'             =>
+              hexChar(text, i + 2) match {
+                case Some(high) if Character.isHighSurrogate(high) =>
+                  val low = if (text.startsWith("\\u", i + 6)) hexChar(text, i + 8) else None
+                  low match {
+                    case Some(l) if Character.isLowSurrogate(l) =>
+                      sb.append(high).append(l)
+                      loop(i + 12)
+                    case _ => Left(s"Invalid escape sequence ${text.substring(i, i + 6)}: a high surrogate must be followed by a low surrogate")
+                  }
+                case Some(low) if Character.isLowSurrogate(low) =>
+                  Left(s"Invalid escape sequence ${text.substring(i, i + 6)}: a low surrogate must follow a high surrogate")
+                case Some(c) =>
+                  sb.append(c)
+                  loop(i + 6)
+                case _ => Left(s"Invalid escape sequence ${text.substring(i, math.min(i + 6, text.length))}: \\u must be followed by 4 hexadecimal digits")
+              }
+            case c => Left(s"Invalid escape sequence \\$c")
+          }
+        }
+
+      loop(0)
+    }
 
   private val NumberRegex = """-?\d+""".r
-  private val FieldRegex = """[^*.\[\]()=!<>\s]+""".r
-  private val SingleQuotedFieldRegex = """(\\.|[^'])+""".r
-  private val DoubleQuotedFieldRegex = """(\\.|[^"])+""".r
-  private val SingleQuotedValueRegex = """(\\.|[^'])*""".r
-  private val DoubleQuotedValueRegex = """(\\.|[^"])*""".r
-  private val NumberValueRegex = """-?\d+(\.\d*)?""".r
+  // RFC 9535 §2.3.3.1: no leading zeros, and no -0
+  private val StrictIntegerRegex = """0|-?[1-9]\d*""".r
+  // quotes are only allowed in the bracket notation, the name must stop at the logical operators and at the union separator,
+  // and control characters (U+0000 to U+001F) aren't allowed, as in quoted strings
+  private val FieldRegex = """[^*.\[\]()=!<>\s'"&|,\x00-\x1F]+""".r
+  // quotes included, so that the whitespace at the beginning of the content isn't skipped
+  private val SingleQuotedValueRegex = """'(?:[^'\\]|\\.)*'""".r
+  private val DoubleQuotedValueRegex = """"(?:[^"\\]|\\.)*"""".r
+  private val NumberValueRegex = """-?\d+(\.\d*)?([eE][+-]?\d+)?""".r
+  // RFC 9535 §2.3.5.1: no leading zeros, but -0 is allowed, and at least one digit after the dot
+  private val StrictNumberValueRegex = """-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?""".r
 
   /// general purpose parsers ///////////////////////////////////////////////
 
-  private def number: Parser[Int] = NumberRegex ^^ (_.toInt)
+  // RFC 9535 §2.1: the integers in indexes and slices must be in the I-JSON range
+  private val MaxIndex = (1L << 53) - 1
+
+  // indexes are clamped to the Int range as no array is that large, so it doesn't change what they select
+  private def number: Parser[Int] = NumberRegex >> { s =>
+    if (!StrictIntegerRegex.matches(s)) {
+      err(s"Integer $s is invalid, integers can't have leading zeros or be -0")
+    } else {
+      s.toLongOption.filter(l => l >= -MaxIndex && l <= MaxIndex) match {
+        case Some(l) => success(math.max(math.min(l, Int.MaxValue), -Int.MaxValue).toInt)
+        case _       => err(s"Integer $s is out of the [-(2^53)+1, (2^53)-1] range")
+      }
+    }
+  }
 
   private def field: Parser[String] = FieldRegex
 
-  private def singleQuotedField = "'" ~> SingleQuotedFieldRegex <~ "'" ^^ (fastReplaceAll(_, "\\'", "'"))
-  private def doubleQuotedField = "\"" ~> DoubleQuotedFieldRegex <~ "\"" ^^ (fastReplaceAll(_, "\\\"", "\""))
-  private def singleQuotedValue = "'" ~> SingleQuotedValueRegex <~ "'" ^^ (fastReplaceAll(_, "\\'", "'"))
-  private def doubleQuotedValue = "\"" ~> DoubleQuotedValueRegex <~ "\"" ^^ (fastReplaceAll(_, "\\\"", "\""))
-  private def quotedField: Parser[String] = singleQuotedField | doubleQuotedField
+  private def unquote(regex: Parser[String], quote: Char): Parser[String] =
+    regex >> { s =>
+      unescape(s.substring(1, s.length - 1), quote) match {
+        case Right(value) => success(value)
+        case Left(error)  => err(error)
+      }
+    }
+  private def singleQuotedValue = unquote(SingleQuotedValueRegex, '\'')
+  private def doubleQuotedValue = unquote(DoubleQuotedValueRegex, '"')
   private def quotedValue: Parser[String] = singleQuotedValue | doubleQuotedValue
 
   /// array parsers /////////////////////////////////////////////////////////
@@ -91,16 +170,19 @@ private[jsonpath] object JsonPathParser extends RegexParsers {
   private def arrayPartial: Parser[ArrayAccessor] =
     arraySlicePartial | arrayRandomAccessPartial
 
-  private def arrayAll: Parser[ArraySlice] =
-    "*" ^^^ ArraySlice.All
-
   private[jsonpath] def arrayAccessors: Parser[ArrayAccessor] =
-    "[" ~> (arrayAll | arrayPartial | arraySlice) <~ "]"
+    "[" ~> (arrayPartial | arraySlice) <~ "]"
 
   /// filters parsers ///////////////////////////////////////////////////////
 
-  private def numberValue: Parser[FilterDirectValue] = NumberValueRegex ^^ { s =>
-    if (s.indexOf('.') != -1) FilterDirectValue.double(s.toDouble) else FilterDirectValue.long(s.toLong)
+  private def numberValue: Parser[FilterDirectValue] = NumberValueRegex >> { s =>
+    if (!StrictNumberValueRegex.matches(s)) {
+      err(s"Number $s is invalid, numbers can't have leading zeros, and must have digits after the dot")
+    } else if (s.exists(c => c == '.' || c == 'e' || c == 'E')) {
+      success(FilterDirectValue.double(s.toDouble))
+    } else {
+      success(s.toLongOption.fold(FilterDirectValue.bigInteger(BigInt(s)))(FilterDirectValue.long))
+    }
   }
 
   private def booleanValue: Parser[FilterDirectValue] =
@@ -126,54 +208,193 @@ private[jsonpath] object JsonPathParser extends RegexParsers {
   private def subQuery: Parser[SubQuery] =
     (current | root) ~ pathSequence ^^ { case c ~ ps => SubQuery(c :: ps) }
 
-  private def expression1: Parser[FilterToken] =
-    subQuery ~ (comparisonOperator ~ (subQuery | value)).? ^^ {
-      case subq1 ~ None         => HasFilter(subq1)
-      case lhs ~ Some(op ~ rhs) => ComparisonFilter(op, lhs, rhs)
+  // RFC 9535 §2.3.5.1: only singular queries, that select at most one node, can be compared
+  /**
+   * RFC 9535 §2.3.5.1 only allows comparing singular queries, made of names and single indexes, which select at most one node. Other queries are compared by
+   * the first node they select, so wildcards, slices, unions and descendant segments are rejected, as the result would depend on the order of the nodes.
+   *
+   * WARNING: this goes beyond RFC 9535, which also rejects filters. Gatling allows queries with filters, comparing the first node they select, so that a value
+   * can be compared with one found elsewhere in the document, eg `@.id == $.items[?(@.name == 'foo')].id`, which the RFC has no way to express.
+   */
+  private def isComparable(value: FilterValue): Boolean =
+    value match {
+      case SubQuery(_ :: tail) =>
+        tail.forall {
+          case Field(_)                    => true
+          case ArrayRandomAccess(_ :: Nil) => true
+          case _: FilterToken              => true
+          case _                           => false
+        }
+      case _ => true
     }
 
-  private def expression2: Parser[FilterToken] =
-    value ~ comparisonOperator ~ subQuery ^^ { case lhs ~ op ~ rhs =>
-      ComparisonFilter(op, lhs, rhs)
+  private val NonSingularQueryMessage =
+    "Queries with wildcards, slices, unions or descendant segments may select several nodes and can't be compared. " +
+      "To test if any of the nodes matches, use a filter in an existence test instead, eg `@.tags[?(@ == 'x')]` instead of `@.tags[*] == 'x'`"
+
+  private def comparableValue(token: AstToken): Either[String, FilterValue] =
+    token match {
+      case value: FilterValue           => if (isComparable(value)) Right(value) else Left(NonSingularQueryMessage)
+      case function: FunctionExpression => Left(s"The result of ${function.name}() can't be compared")
+      case other                        => Left(s"$other can't be compared")
     }
 
-  private def expression: Parser[FilterToken] = expression1 | expression2
+  private def comparison(op: ComparisonOperator, lhs: AstToken, rhs: AstToken): Parser[FilterToken] =
+    (for {
+      l <- comparableValue(lhs)
+      r <- comparableValue(rhs)
+    } yield ComparisonFilter(op, l, r)).fold(err, success)
 
-  private def booleanOperator: Parser[BinaryBooleanOperator] = "&&" ^^^ AndOperator | "||" ^^^ OrOperator
+  /// function extensions parsers (RFC 9535 §2.4) ///////////////////////////
+
+  // no whitespace is allowed between the name of a function and the opening parenthesis
+  private val FunctionNameRegex = """[a-z][a-z0-9_]*(?=\()""".r
+
+  // the parameters that take a value accept the same queries as comparisons, see isComparable
+  private def valueArgument(function: String, arg: AstToken): Either[String, FilterValue] =
+    arg match {
+      case value: FilterValue if isComparable(value) => Right(value)
+      case _                                         =>
+        Left(s"The arguments of $function() must be literals, queries that select at most one node, or the result of length(), count() or value()")
+    }
+
+  private def nodesArgument(function: String, arg: AstToken): Either[String, SubQuery] =
+    arg match {
+      case query: SubQuery => Right(query)
+      case _               => Left(s"The argument of $function() must be a query")
+    }
+
+  private def function(name: String, args: List[AstToken]): Parser[FunctionExpression] =
+    ((name, args) match {
+      case ("length", arg :: Nil)                        => valueArgument(name, arg).map(LengthFunction)
+      case ("count", arg :: Nil)                         => nodesArgument(name, arg).map(CountFunction)
+      case ("value", arg :: Nil)                         => nodesArgument(name, arg).map(ValueFunction)
+      case ("match" | "search", subject :: regex :: Nil) =>
+        for {
+          s <- valueArgument(name, subject)
+          r <- valueArgument(name, regex)
+        } yield RegexFunction(name == "match", s, r)
+      case ("length" | "count" | "value", _) => Left(s"$name() takes 1 argument")
+      case ("match" | "search", _)           => Left(s"$name() takes 2 arguments")
+      case _                                 => Left(s"Unknown function $name(), the supported functions are length(), count(), match(), search() and value()")
+    }).fold(err, success)
 
   @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
-  private def booleanExpression: Parser[FilterToken] =
-    expression ~ (booleanOperator ~ booleanExpression).? ^^ {
-      case lhs ~ None => lhs
-      // Balance the AST tree so that all "Or" operations are always on top of any "And" operation.
-      // Indeed, the "And" operations have a higher priority and must be executed first.
-      case lhs1 ~ Some(AndOperator ~ BooleanFilter(OrOperator, lhs2, rhs2)) =>
-        BooleanFilter(OrOperator, BooleanFilter(AndOperator, lhs1, lhs2), rhs2)
-      case lhs ~ Some(op ~ rhs) => BooleanFilter(op, lhs, rhs)
+  private def functionArgument: Parser[AstToken] = functionExpression | value | subQuery
+
+  @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
+  private def functionExpression: Parser[FunctionExpression] =
+    FunctionNameRegex ~ ("(" ~> repsep(functionArgument, ",") <~ ")") >> { case name ~ args => function(name, args) }
+
+  /// logical expressions parsers ///////////////////////////////////////////
+
+  // a test: an existence test or a function returning a logical value, ie match() or search()
+  private def test(token: AstToken): Parser[FilterToken] =
+    token match {
+      case query: SubQuery              => success(HasFilter(query))
+      case filter: FilterToken          => success(filter)
+      case function: FunctionExpression => err(s"The result of ${function.name}() must be compared")
+      case _                            => err("Literals must be compared")
     }
 
-  private def recursiveSubscriptFilter: Parser[RecursiveFilterToken] =
-    (("..*" | "..") ~> subscriptFilter) ^^ RecursiveFilterToken
+  private def comparable: Parser[AstToken] = functionExpression | subQuery | value
 
+  private def expression: Parser[FilterToken] =
+    comparable ~ (comparisonOperator ~ comparable).? >> {
+      case lhs ~ Some(op ~ rhs) => comparison(op, lhs, rhs)
+      case token ~ None         => test(token)
+    }
+
+  // RFC 9535 §2.3.5.1: `!` negates an existence test or a parenthesized expression, `&&` takes precedence over `||`
+
+  private def notExistenceTest: Parser[FilterToken] = "!" ~> (functionExpression | subQuery) >> test ^^ NotFilter
+
+  @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
+  private def parenthesizedExpression: Parser[FilterToken] =
+    "!".? ~ ("(" ~> logicalOrExpression <~ ")") ^^ {
+      case Some(_) ~ filter => NotFilter(filter)
+      case _ ~ filter       => filter
+    }
+
+  @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
+  private def basicExpression: Parser[FilterToken] = parenthesizedExpression | notExistenceTest | expression
+
+  @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
+  private def logicalAndExpression: Parser[FilterToken] =
+    basicExpression ~ rep("&&" ~> basicExpression) ^^ { case head ~ tail => tail.foldLeft(head)(BooleanFilter(AndOperator, _, _)) }
+
+  @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
+  private def logicalOrExpression: Parser[FilterToken] =
+    logicalAndExpression ~ rep("||" ~> logicalAndExpression) ^^ { case head ~ tail => tail.foldLeft(head)(BooleanFilter(OrOperator, _, _)) }
+
+  private def recursiveSubscriptFilter: Parser[RecursiveFilterToken] =
+    (("..*" | doubleDot) ~> subscriptFilter) ^^ RecursiveFilterToken
+
+  // the parentheses around the expression, as in `[?(@.a)]`, are optional, as in `[?@.a]`
   private[jsonpath] def subscriptFilter: Parser[FilterToken] =
-    "[?(" ~> booleanExpression <~ ")]"
+    "[" ~> "?" ~> logicalOrExpression <~ "]"
 
   /// child accessors parsers ///////////////////////////////////////////////
 
+  // RFC 9535 §2.5: whitespace is allowed between segments, eg `$ .a`, but not after `.` and `..`, eg `$. a`
+  private def noWhitespaceAfter(token: String): Parser[Unit] =
+    Parser { in =>
+      if (!in.atEnd && Character.isWhitespace(in.first)) Error(s"Whitespace isn't allowed after `$token`", in) else Success((), in)
+    }
+
+  private def dot: Parser[String] = "." <~ noWhitespaceAfter(".")
+
+  private def doubleDot: Parser[String] = ".." <~ noWhitespaceAfter("..")
+
+  private def quotedNames: Parser[List[String]] = "[" ~> rep1sep(quotedValue, ",") <~ "]"
+
   private[jsonpath] def subscriptField: Parser[FieldAccessor] =
-    "[" ~> rep1sep(quotedField, ",") <~ "]" ^^ {
+    quotedNames ^^ {
       case f1 :: Nil => Field(f1)
       case fields    => MultiField(fields)
     }
 
   private[jsonpath] def dotField: Parser[FieldAccessor] =
-    "." ~> field ^^ Field
+    dot ~> field ^^ Field
 
-  // TODO recursive with `subscriptField`
   private def recursiveField: Parser[FieldAccessor] =
-    ".." ~> field ^^ RecursiveField
+    doubleDot ~> field ^^ RecursiveField
 
-  private def anyChild: Parser[FieldAccessor] = (".*" | "['*']" | """["*"]""") ^^^ AnyField
+  private def recursiveSubscript: Parser[PathToken] =
+    doubleDot ~> (
+      ("[" ~ "*" ~ "]") ^^^ RecursiveAnyField
+        | quotedNames ^^ {
+          case name :: Nil => RecursiveField(name)
+          case names       => RecursiveMultiField(names)
+        }
+        | arrayAccessors ^^ RecursiveArrayAccess
+    )
+
+  /// unions parsers ///////////////////////////////////////////////////////
+
+  // the selectors that can be mixed in a union, only tried once the more specific parsers for names only, indexes only, a slice or a filter have failed
+  private def unionSelector: Parser[PathToken] =
+    quotedValue ^^ Field |
+      "*" ^^^ AnyField |
+      "?" ~> logicalOrExpression |
+      arraySlicePartial |
+      arraySlice |
+      number ^^ (index => ArrayRandomAccess(index :: Nil))
+
+  private def unionSelectors: Parser[List[PathToken]] = "[" ~> rep1sep(unionSelector, ",") <~ "]"
+
+  private def union: Parser[Union] = unionSelectors ^^ Union
+
+  private def recursiveUnion: Parser[RecursiveUnion] =
+    doubleDot ~> unionSelectors >> { selectors =>
+      if (selectors.exists(_.isInstanceOf[FilterToken])) {
+        err("Filters can't be mixed with other selectors after `..`")
+      } else {
+        success(RecursiveUnion(selectors))
+      }
+    }
+
+  private def anyChild: Parser[FieldAccessor] = (".*" | "[" ~ "*" ~ "]") ^^^ AnyField
 
   private def recursiveAny: Parser[FieldAccessor] = "..*" ^^^ RecursiveAnyField
 
@@ -182,6 +403,7 @@ private[jsonpath] object JsonPathParser extends RegexParsers {
       | recursiveSubscriptFilter
       | recursiveAny
       | recursiveField
+      | recursiveSubscript
       | anyChild
       | subscriptField
   )
@@ -190,7 +412,7 @@ private[jsonpath] object JsonPathParser extends RegexParsers {
 
   private def childAccess = fieldAccessors | arrayAccessors
 
-  private[jsonpath] def pathSequence: Parser[List[PathToken]] = rep(childAccess | subscriptFilter)
+  private[jsonpath] def pathSequence: Parser[List[PathToken]] = rep(childAccess | subscriptFilter | recursiveUnion | union)
 
   private[jsonpath] def root: Parser[PathToken] = "$" ^^^ RootNode
 
@@ -203,8 +425,14 @@ private[jsonpath] final class JsonPathParser {
 
   private[jsonpath] def parse(jsonpath: String): JsonPathParser.ParseResult[List[PathToken]] = JsonPathParser.parse(query, jsonpath)
 
-  def compile(jsonpath: String): Either[JPError, JsonPath] = parse(jsonpath) match {
-    case JsonPathParser.Success(q, _) => Right(new JsonPath(q))
-    case ns: JsonPathParser.NoSuccess => Left(JPError(ns.msg))
-  }
+  // RFC 9535 §2.1.1: no whitespace is allowed at the beginning or at the end of the expression
+  def compile(jsonpath: String): Either[JPError, JsonPath] =
+    if (jsonpath.nonEmpty && (Character.isWhitespace(jsonpath.head) || Character.isWhitespace(jsonpath.last))) {
+      Left(JPError("Whitespace isn't allowed at the beginning or at the end of JsonPath expressions"))
+    } else {
+      parse(jsonpath) match {
+        case JsonPathParser.Success(q, _) => Right(new JsonPath(q))
+        case ns: JsonPathParser.NoSuccess => Left(JPError(ns.msg))
+      }
+    }
 }

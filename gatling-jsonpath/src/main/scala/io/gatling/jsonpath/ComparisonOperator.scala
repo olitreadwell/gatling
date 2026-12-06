@@ -16,6 +16,8 @@
 
 package io.gatling.jsonpath
 
+import scala.jdk.CollectionConverters._
+
 import com.fasterxml.jackson.core.JsonParser.NumberType
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.JsonNodeType._
@@ -74,12 +76,12 @@ sealed trait ComparisonWithOrderingOperator extends ComparisonOperator {
       case _ => false
     }
 
+  // RFC 9535 §2.3.5.2.2: only numbers and strings are ordered
   def apply(lhs: JsonNode, rhs: JsonNode): Boolean =
     lhs.getNodeType match {
-      case STRING  => rhs.getNodeType == STRING && compare(lhs.textValue, rhs.textValue)
-      case BOOLEAN => rhs.getNodeType == BOOLEAN && compare(lhs.booleanValue, rhs.booleanValue)
-      case NUMBER  => rhs.getNodeType == NUMBER && compareNumbers(lhs, rhs)
-      case _       => false
+      case STRING => rhs.getNodeType == STRING && compare(lhs.textValue, rhs.textValue)
+      case NUMBER => rhs.getNodeType == NUMBER && compareNumbers(lhs, rhs)
+      case _      => false
     }
 }
 
@@ -88,8 +90,23 @@ case object EqWithOrderingOperator extends ComparisonWithOrderingOperator {
 }
 
 case object EqOperator extends ComparisonOperator {
+  @SuppressWarnings(Array("org.wartremover.warts.Recursion"))
   override def apply(lhs: JsonNode, rhs: JsonNode): Boolean =
-    (lhs.getNodeType == NULL && rhs.getNodeType == NULL) || EqWithOrderingOperator(lhs, rhs)
+    (lhs.getNodeType, rhs.getNodeType) match {
+      case (NULL, NULL)       => true
+      case (BOOLEAN, BOOLEAN) => lhs.booleanValue == rhs.booleanValue
+      // a sub query that selects nothing is only equal to another one that selects nothing
+      case (MISSING, MISSING) => true
+      // RFC 9535 §2.3.5.2.2: arrays are equal if their elements are equal, pairwise, and objects if they have the same names with equal values
+      case (ARRAY, ARRAY) =>
+        lhs.size == rhs.size && (0 until lhs.size).forall(i => apply(lhs.get(i), rhs.get(i)))
+      case (OBJECT, OBJECT) =>
+        lhs.size == rhs.size && lhs.properties.iterator.asScala.forall { entry =>
+          val other = rhs.get(entry.getKey)
+          other != null && apply(entry.getValue, other)
+        }
+      case _ => EqWithOrderingOperator(lhs, rhs)
+    }
 }
 
 case object NotEqOperator extends ComparisonOperator {
@@ -104,12 +121,13 @@ case object GreaterOperator extends ComparisonWithOrderingOperator {
   override protected def compare[T: Ordering](lhs: T, rhs: T): Boolean = Ordering[T].gt(lhs, rhs)
 }
 
-case object LessOrEqOperator extends ComparisonWithOrderingOperator {
-  override protected def compare[T: Ordering](lhs: T, rhs: T): Boolean = Ordering[T].lteq(lhs, rhs)
+// RFC 9535 §2.3.5.2.2: `<=` is `<` or `==`, so it's also true for equal values that aren't ordered, eg `null <= null`
+case object LessOrEqOperator extends ComparisonOperator {
+  override def apply(lhs: JsonNode, rhs: JsonNode): Boolean = LessOperator(lhs, rhs) || EqOperator(lhs, rhs)
 }
 
-case object GreaterOrEqOperator extends ComparisonWithOrderingOperator {
-  override protected def compare[T: Ordering](lhs: T, rhs: T): Boolean = Ordering[T].gteq(lhs, rhs)
+case object GreaterOrEqOperator extends ComparisonOperator {
+  override def apply(lhs: JsonNode, rhs: JsonNode): Boolean = GreaterOperator(lhs, rhs) || EqOperator(lhs, rhs)
 }
 
 // Binary boolean operators

@@ -1,0 +1,139 @@
+/*
+ * Copyright 2011-2026 GatlingCorp (https://gatling.io)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package io.gatling.jsonpath
+
+import scala.jdk.CollectionConverters._
+
+import com.fasterxml.jackson.databind.{ JsonNode, ObjectMapper }
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * Runs the JSONPath Compliance Test Suite (https://github.com/jsonpath-standard/jsonpath-compliance-test-suite), the test suite of RFC 9535, as a regression
+ * test.
+ *
+ * Gatling's JsonPath doesn't pass every case: each failing case is listed in [[JsonPathComplianceSpec.ExpectedDeviations]] with the reason why. A case fails
+ * the build when it deviates from the RFC without being listed, or when it's listed but now behaves differently, eg because a feature was implemented: then,
+ * update the list.
+ *
+ * The suite is copied in src/test/resources/jsonpath-compliance-test-suite, see the README there to upgrade it.
+ */
+object JsonPathComplianceSpec {
+  sealed abstract class Outcome(val description: String) extends Product with Serializable
+  object Outcome {
+    case object Pass extends Outcome("behaves as RFC 9535 specifies")
+    case object AcceptedInvalid extends Outcome("accepts a selector RFC 9535 says is invalid")
+    case object RejectedValid extends Outcome("rejects a selector RFC 9535 says is valid")
+    case object OrderOnly extends Outcome("selects the expected nodes, but in another order")
+    case object WrongResult extends Outcome("selects other nodes than expected")
+  }
+
+  sealed abstract class Deviation(val outcome: Outcome) extends Product with Serializable
+  object Deviation {
+    // deliberate deviations, see the WARNING comments in the code
+
+    /** A filter applied to an object tests the object itself, not its members. */
+    case object FilterOnObject extends Deviation(Outcome.WrongResult)
+
+    /** `..` walks depth-first instead of selecting the children of each node before its descendants. */
+    case object DescendantOrder extends Deviation(Outcome.OrderOnly)
+
+    // leniencies: selectors the RFC considers invalid but that we can make sense of
+
+    /** Names in the dot notation can start with a digit or contain a hyphen. */
+    case object DotNotationNames extends Deviation(Outcome.AcceptedInvalid)
+  }
+
+  // format: off
+  private val ExpectedDeviationsByReason: Seq[(Deviation, Seq[String])] = Seq(
+    Deviation.FilterOnObject -> Seq(
+      "filter, absolute existence, without segments",
+      "filter, existence, without segments",
+      "filter, name segment on primitive, selects nothing",
+      "filter, object data",
+      "whitespace, functions, newlines in an absolute singular selector",
+      "whitespace, functions, returns in an absolute singular selector",
+      "whitespace, functions, spaces in an absolute singular selector",
+      "whitespace, functions, tabs in an absolute singular selector",
+    ),
+    Deviation.DescendantOrder -> Seq(
+      "basic, descendant segment, wildcard selector, nested arrays",
+      "basic, descendant segment, wildcard selector, nested objects",
+    ),
+    Deviation.DotNotationNames -> Seq(
+      "basic, name shorthand, hyphen",
+      "basic, name shorthand, number",
+    ),
+  )
+  // format: on
+
+  val ExpectedDeviations: Map[String, Deviation] =
+    ExpectedDeviationsByReason.flatMap { case (deviation, names) => names.map(_ -> deviation) }.toMap
+
+  final case class TestCase(name: String, json: JsonNode)
+
+  private val Mapper = new ObjectMapper
+
+  val TestCases: Seq[TestCase] = {
+    val is = getClass.getResourceAsStream("/jsonpath-compliance-test-suite/cts.json")
+    try {
+      Mapper.readTree(is).get("tests").elements.asScala.map(json => TestCase(json.get("name").asText, json)).toVector
+    } finally {
+      is.close()
+    }
+  }
+
+  private def nodes(array: JsonNode): Seq[JsonNode] = array.elements.asScala.toVector
+
+  private def sorted(nodes: Seq[JsonNode]): Seq[JsonNode] = nodes.sortBy(_.toString)
+
+  def outcome(testCase: TestCase): Outcome = {
+    val json = testCase.json
+    val invalid = json.path("invalid_selector").asBoolean(false)
+    JsonPath.compile(json.get("selector").asText) match {
+      case Left(_)             => if (invalid) Outcome.Pass else Outcome.RejectedValid
+      case Right(_) if invalid => Outcome.AcceptedInvalid
+      case Right(path)         =>
+        val actual = path.query(json.get("document")).toVector
+        val alternatives = if (json.has("result")) Seq(nodes(json.get("result"))) else nodes(json.get("results")).map(nodes)
+        if (alternatives.contains(actual)) {
+          Outcome.Pass
+        } else if (alternatives.exists(sorted(_) == sorted(actual))) {
+          Outcome.OrderOnly
+        } else {
+          Outcome.WrongResult
+        }
+    }
+  }
+}
+
+class JsonPathComplianceSpec extends AnyFunSuite with Matchers {
+  import JsonPathComplianceSpec._
+
+  test("expected deviations must exist in the compliance test suite") {
+    ExpectedDeviations.keySet -- TestCases.map(_.name) shouldBe empty
+  }
+
+  TestCases.foreach { testCase =>
+    test(testCase.name) {
+      val expected = ExpectedDeviations.get(testCase.name).fold[Outcome](Outcome.Pass)(_.outcome)
+      withClue(s"selector ${testCase.json.get("selector")} ${outcome(testCase).description}, expected it ${expected.description}:") {
+        outcome(testCase) shouldBe expected
+      }
+    }
+  }
+}
