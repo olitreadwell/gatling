@@ -62,8 +62,10 @@ final class SseIdleState(fsm: SseFsm, session: Session) extends SseState(fsm) wi
     NextSseState(this)
   }
 
-  override def onSseStreamConnected(timestamp: Long): NextSseState = {
+  override def onSseStreamConnected(cookies: List[SseResponseCookies], timestamp: Long): NextSseState = {
     logger.debug("SSE Stream reconnected while in Idle state")
+    // The cookies set by a reconnection (and its redirects) don't reach the virtual user's session: it has moved on and the FSM no
+    // longer owns it. The stream keeps them for its own next reconnections, but doesn't see the cookies the virtual user got since.
     NextSseState(this)
   }
 
