@@ -25,6 +25,7 @@ import io.gatling.http.auth.DigestAuthSupport
 import io.gatling.http.cache.Http2PriorKnowledgeSupport
 import io.gatling.http.client.{ Request, RequestBuilder }
 import io.gatling.http.client.realm.DigestRealm
+import io.gatling.http.client.referrer.ReferrerPolicy
 import io.gatling.http.client.uri.Uri
 import io.gatling.http.cookie.CookieSupport
 import io.gatling.http.cors.{ Cors, Credentials }
@@ -38,8 +39,9 @@ object FollowUpProcessor {
 
   /**
    * Builds a follow-up request that keeps the original request's settings: only the request line, the headers and the body differ, and the cookies and the
-   * HTTP/2 prior knowledge are the ones for the follow-up's remote. Cookies and realm are only set if the credentials mode allows them for the follow-up's
-   * origin, and the realm is never sent to another origin than the original request's one, like browsers' HTTP authentication cache.
+   * HTTP/2 prior knowledge are the ones for the follow-up's remote. Stored cookies and realm are only set if the credentials mode allows them for the
+   * follow-up's origin, and the realm and the Cookie header the user set are never sent to another origin than the original request's one, like browsers' HTTP
+   * authentication cache.
    */
   private def followUpRequestBuilder(
       name: String,
@@ -58,6 +60,7 @@ object FollowUpProcessor {
       new RequestBuilder(name, method, uri, originalRequest.getNameResolver)
         .setHeaders(headers)
         .setAutoOrigin(originalRequest.isAutoOrigin)
+        .setReferrer(originalRequest.getReferrer)
         .setLocalAddresses(originalRequest.getLocalAddresses)
         .setRealm(if (includeCredentials && originalRequest.getUri.isSameBase(uri)) originalRequest.getRealm else null)
         .setRequestTimeout(originalRequest.getRequestTimeout)
@@ -71,6 +74,12 @@ object FollowUpProcessor {
       requestBuilder.setProxyServer(originalRequest.getProxyServer)
       requestBuilder.setProxyProtocolSourceIpV4Address(originalRequest.getProxyProtocolSourceIpV4Address)
       requestBuilder.setProxyProtocolSourceIpV6Address(originalRequest.getProxyProtocolSourceIpV6Address)
+    }
+
+    // the Cookie header the user set has neither domain nor path: like the Authorization header, it must not leak to another origin
+    val userCookieHeader = originalRequest.getUserCookieHeader
+    if (userCookieHeader != null && originalRequest.getUri.isSameBase(uri)) {
+      headers.set(HttpHeaderNames.COOKIE, userCookieHeader)
     }
 
     if (includeCredentials) {
@@ -105,6 +114,7 @@ object FollowUpProcessor {
       originalRequest: Request,
       session: Session,
       responseStatus: HttpResponseStatus,
+      responseHeaders: HttpHeaders,
       httpProtocol: HttpProtocol,
       redirectUri: Uri,
       defaultCharset: Charset,
@@ -142,6 +152,12 @@ object FollowUpProcessor {
       headers.remove(HttpHeaderNames.CONTENT_TYPE)
     }
 
+    // https://w3c.github.io/webappsec-referrer-policy/#integration-with-fetch: the Referer is recomputed for each hop, with the redirect response's policy if any
+    val redirectReferrer = Option(originalRequest.getReferrer).map { referrer =>
+      headers.remove(HttpHeaderNames.REFERER)
+      referrer.redirect(originalRequest.getUri, redirectUri, ReferrerPolicy.parse(responseHeaders.getAll(ReferrerPolicy.REFERRER_POLICY)))
+    }
+
     val requestBuilder =
       followUpRequestBuilder(
         httpProtocol.responsePart.redirectNamingStrategy(redirectUri, requestName, redirectCount),
@@ -155,6 +171,8 @@ object FollowUpProcessor {
         useProxy = !httpProtocol.proxyPart.proxyExceptions.contains(redirectUri.getHost),
         cors
       )
+
+    redirectReferrer.foreach(requestBuilder.setReferrer)
 
     if (keepBody) {
       Option(originalRequest.getBody).foreach(body => requestBuilder.setBodyBuilder(body.newBuilder))

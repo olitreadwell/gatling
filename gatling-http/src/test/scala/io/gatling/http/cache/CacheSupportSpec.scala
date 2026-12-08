@@ -509,7 +509,7 @@ class CacheSupportSpec extends AnyFlatSpecLike with Matchers with EmptySession {
       storeWith(requestFor(method), status, headers: _*)
 
     def storeWith(request: Request, status: Int, headers: (CharSequence, String)*): Unit =
-      session = fixedHttpCaches.cacheContent(session, protocol, request, HttpResponseStatus.valueOf(status), responseHeaders(headers: _*))
+      session = fixedHttpCaches.cacheContent(session, protocol, request, HttpResponseStatus.valueOf(status), responseHeaders(headers: _*), None)
 
     def entry: Option[ContentCacheEntry] = fixedHttpCaches.contentCacheEntry(session, request)
 
@@ -529,7 +529,7 @@ class CacheSupportSpec extends AnyFlatSpecLike with Matchers with EmptySession {
     def addRedirect(from: String, to: String): Unit = {
       val request = new RequestBuilder("request", HttpMethod.GET, Uri.create(from), null)
         .build()
-      session = httpCaches.addRedirect(session, request, Uri.create(to))
+      session = httpCaches.addRedirect(session, request, Uri.create(to), None)
     }
   }
 
@@ -626,6 +626,7 @@ class CacheSupportSpec extends AnyFlatSpecLike with Matchers with EmptySession {
       new DefaultHttpHeaders,
       ju.Collections.emptyList(),
       null,
+      null,
       0L,
       false,
       null,
@@ -636,6 +637,7 @@ class CacheSupportSpec extends AnyFlatSpecLike with Matchers with EmptySession {
       null,
       null,
       false,
+      null,
       null,
       null,
       null

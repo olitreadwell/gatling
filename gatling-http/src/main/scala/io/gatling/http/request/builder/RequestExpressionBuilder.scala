@@ -78,7 +78,7 @@ abstract class RequestExpressionBuilder(
 
   private val refererHeaderIsUndefined: Boolean = !headers.keys.exists(AsciiString.contentEqualsIgnoreCase(_, HttpHeaderNames.REFERER))
 
-  // only an Origin header set by the user (on the request or the protocol) makes a request subject to CORS, not the one autoOrigin derives from the Referer
+  // only an Origin header set by the user (on the request or the protocol) makes a request subject to CORS, not the one autoOrigin derives from the referrer
   protected val hasOriginHeader: Boolean = headers.keys.exists(AsciiString.contentEqualsIgnoreCase(_, HttpHeaderNames.ORIGIN))
 
   /**
@@ -209,7 +209,8 @@ abstract class RequestExpressionBuilder(
   private def configureHeaders(session: Session, requestBuilder: ClientRequestBuilder): Validation[_] = {
     staticHeaders.foreach { case (key, value) => requestBuilder.addHeader(key, value) }
     if (addRefererHeader) {
-      RefererHandling.getStoredReferer(session).foreach(requestBuilder.addHeader(HttpHeaderNames.REFERER, _))
+      // the Referer and Origin headers are computed from it when the request is built, as they depend on the referrer policy
+      RefererHandling.getStoredReferrer(session).foreach(requestBuilder.setReferrer)
     }
     if (dynamicHeaders.isEmpty) {
       Validation.unit

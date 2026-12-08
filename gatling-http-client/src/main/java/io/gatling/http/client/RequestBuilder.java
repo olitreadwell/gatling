@@ -17,7 +17,6 @@
 package io.gatling.http.client;
 
 import static io.gatling.http.client.util.HttpUtils.*;
-import static io.gatling.http.client.util.MiscUtils.isNonEmpty;
 import static io.netty.handler.codec.http.HttpHeaderNames.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -28,12 +27,12 @@ import io.gatling.http.client.proxy.ProxyServer;
 import io.gatling.http.client.realm.BasicRealm;
 import io.gatling.http.client.realm.DigestRealm;
 import io.gatling.http.client.realm.Realm;
+import io.gatling.http.client.referrer.Referrer;
 import io.gatling.http.client.resolver.InetAddressNameResolver;
 import io.gatling.http.client.uri.Uri;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
-import io.netty.handler.codec.http.cookie.ClientCookieEncoder;
 import io.netty.handler.codec.http.cookie.Cookie;
 import io.netty.util.AsciiString;
 import java.nio.charset.Charset;
@@ -65,6 +64,7 @@ public final class RequestBuilder {
   private Http2FlowControlWindows http2FlowControlWindows = Http2FlowControlWindows.DEFAULT;
   private String wsSubprotocol;
   private Charset defaultCharset = UTF_8;
+  private Referrer referrer;
 
   public RequestBuilder(
       String name, HttpMethod method, Uri uri, InetAddressNameResolver nameResolver) {
@@ -168,11 +168,29 @@ public final class RequestBuilder {
     return this;
   }
 
+  /**
+   * @param referrer the referrer the Referer header, unless already set, and the Origin header, if
+   *     autoOrigin is enabled, are computed from
+   * @return this builder
+   */
+  public RequestBuilder setReferrer(Referrer referrer) {
+    this.referrer = referrer;
+    return this;
+  }
+
   public String getContentType() {
     return headers.get(CONTENT_TYPE);
   }
 
   public Request build() {
+    Referrer resolvedReferrer = null;
+    if (referrer != null) {
+      resolvedReferrer = referrer.resolve(uri);
+      if (resolvedReferrer.getReferrer() != null && !headers.contains(REFERER)) {
+        headers.set(REFERER, resolvedReferrer.getReferrer().toUrl());
+      }
+    }
+
     if (!headers.contains(ACCEPT)) {
       headers.set(ACCEPT, ACCEPT_ALL_HEADER_VALUE);
     }
@@ -203,20 +221,30 @@ public final class RequestBuilder {
       }
     }
 
-    if (isNonEmpty(cookies)) {
-      headers.set(COOKIE, ClientCookieEncoder.LAX.encode(cookies));
+    // a Cookie header set by the user is merged with the stored cookies, not overridden
+    List<String> userCookieHeaders = headers.getAll(COOKIE);
+    String userCookieHeader =
+        userCookieHeaders.isEmpty() ? null : String.join("; ", userCookieHeaders);
+    String cookieHeader = mergeCookieHeader(userCookieHeader, cookies);
+    if (cookieHeader != null) {
+      headers.set(COOKIE, cookieHeader);
     }
 
-    if (autoOrigin) {
-      String referer = headers.get(REFERER);
-      if (referer != null
-          && !HttpMethod.GET.equals(method)
-          && !HttpMethod.HEAD.equals(method)
-          && !headers.contains(ORIGIN)) {
-        String origin = originHeader(referer);
-        if (origin != null) {
-          headers.set(ORIGIN, origin);
-        }
+    // like Chrome, a WebSocket handshake always has an Origin, even though it's a GET
+    if (autoOrigin
+        && (uri.isWebSocket()
+            || (!HttpMethod.GET.equals(method) && !HttpMethod.HEAD.equals(method)))
+        && !headers.contains(ORIGIN)) {
+      String origin;
+      if (resolvedReferrer != null) {
+        origin = resolvedReferrer.getOrigin();
+      } else {
+        // no referrer, but maybe a Referer header set by the user
+        String referer = headers.get(REFERER);
+        origin = referer != null ? originHeader(referer) : null;
+      }
+      if (origin != null) {
+        headers.set(ORIGIN, origin);
       }
     }
 
@@ -241,6 +269,7 @@ public final class RequestBuilder {
         uri,
         headers,
         cookies != null ? cookies : Collections.emptyList(),
+        userCookieHeader,
         body,
         requestTimeout,
         autoOrigin,
@@ -254,6 +283,7 @@ public final class RequestBuilder {
         http2Enabled,
         http2PriorKnowledge,
         http2FlowControlWindows,
-        wsSubprotocol);
+        wsSubprotocol,
+        resolvedReferrer);
   }
 }

@@ -19,6 +19,7 @@ package io.gatling.http.client;
 import io.gatling.http.client.body.RequestBody;
 import io.gatling.http.client.proxy.ProxyServer;
 import io.gatling.http.client.realm.Realm;
+import io.gatling.http.client.referrer.Referrer;
 import io.gatling.http.client.resolver.InetAddressNameResolver;
 import io.gatling.http.client.uri.Uri;
 import io.netty.handler.codec.http.HttpHeaders;
@@ -34,6 +35,8 @@ public final class Request {
   private final Uri uri;
   private final HttpHeaders headers;
   private final List<Cookie> cookies;
+  // the Cookie header the user set, before the stored cookies were merged into it
+  private final String userCookieHeader;
   private final RequestBody body;
   private final long requestTimeout;
   private final boolean autoOrigin;
@@ -48,6 +51,7 @@ public final class Request {
   private final Http2PriorKnowledge http2PriorKnowledge;
   private final Http2FlowControlWindows http2FlowControlWindows;
   private final String wsSubprotocol;
+  private final Referrer referrer;
 
   public Request(
       String name,
@@ -55,6 +59,7 @@ public final class Request {
       Uri uri,
       HttpHeaders headers,
       List<Cookie> cookies,
+      String userCookieHeader,
       RequestBody body,
       long requestTimeout,
       boolean autoOrigin,
@@ -68,12 +73,14 @@ public final class Request {
       boolean http2Enabled,
       Http2PriorKnowledge http2PriorKnowledge,
       Http2FlowControlWindows http2FlowControlWindows,
-      String wsSubprotocol) {
+      String wsSubprotocol,
+      Referrer referrer) {
     this.name = name;
     this.method = method;
     this.uri = uri;
     this.headers = headers;
     this.cookies = cookies;
+    this.userCookieHeader = userCookieHeader;
     this.body = body;
     this.requestTimeout = requestTimeout;
     this.autoOrigin = autoOrigin;
@@ -88,6 +95,7 @@ public final class Request {
     this.http2PriorKnowledge = http2PriorKnowledge;
     this.http2FlowControlWindows = http2FlowControlWindows;
     this.wsSubprotocol = wsSubprotocol;
+    this.referrer = referrer;
   }
 
   public Request copyWithCopiedHeaders() {
@@ -97,6 +105,7 @@ public final class Request {
         this.uri,
         this.headers.copy(),
         this.cookies,
+        this.userCookieHeader,
         this.body,
         this.requestTimeout,
         this.autoOrigin,
@@ -110,7 +119,8 @@ public final class Request {
         this.http2Enabled,
         this.http2PriorKnowledge,
         this.http2FlowControlWindows,
-        this.wsSubprotocol);
+        this.wsSubprotocol,
+        this.referrer);
   }
 
   public Request copyWithNewUri(Uri uri) {
@@ -120,6 +130,7 @@ public final class Request {
         uri,
         this.headers,
         this.cookies,
+        this.userCookieHeader,
         this.body,
         this.requestTimeout,
         this.autoOrigin,
@@ -133,7 +144,8 @@ public final class Request {
         this.http2Enabled,
         this.http2PriorKnowledge,
         this.http2FlowControlWindows,
-        this.wsSubprotocol);
+        this.wsSubprotocol,
+        this.referrer);
   }
 
   public Request copyWithNewBody(RequestBody body) {
@@ -143,6 +155,7 @@ public final class Request {
         this.uri,
         this.headers,
         this.cookies,
+        this.userCookieHeader,
         body,
         this.requestTimeout,
         this.autoOrigin,
@@ -156,7 +169,8 @@ public final class Request {
         this.http2Enabled,
         this.http2PriorKnowledge,
         this.http2FlowControlWindows,
-        this.wsSubprotocol);
+        this.wsSubprotocol,
+        this.referrer);
   }
 
   public Request copyWithHttp2PriorKnowledge(Http2PriorKnowledge http2PriorKnowledge) {
@@ -166,6 +180,7 @@ public final class Request {
         this.uri,
         this.headers,
         this.cookies,
+        this.userCookieHeader,
         this.body,
         this.requestTimeout,
         this.autoOrigin,
@@ -179,7 +194,8 @@ public final class Request {
         this.http2Enabled,
         http2PriorKnowledge,
         this.http2FlowControlWindows,
-        this.wsSubprotocol);
+        this.wsSubprotocol,
+        this.referrer);
   }
 
   public String getName() {
@@ -200,6 +216,10 @@ public final class Request {
 
   public List<Cookie> getCookies() {
     return cookies;
+  }
+
+  public String getUserCookieHeader() {
+    return userCookieHeader;
   }
 
   public RequestBody getBody() {
@@ -258,6 +278,13 @@ public final class Request {
     return wsSubprotocol;
   }
 
+  /**
+   * @return the referrer the Referer and Origin headers were computed from, null if they weren't
+   */
+  public Referrer getReferrer() {
+    return referrer;
+  }
+
   @Override
   public String toString() {
     return "Request{"
@@ -295,6 +322,8 @@ public final class Request {
         + http2FlowControlWindows
         + ", wsSubprotocol="
         + wsSubprotocol
+        + ", referrer="
+        + referrer
         + '}';
   }
 }
