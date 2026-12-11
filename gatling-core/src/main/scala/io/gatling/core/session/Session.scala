@@ -16,6 +16,7 @@
 
 package io.gatling.core.session
 
+import scala.annotation.tailrec
 import scala.reflect.ClassTag
 
 import io.gatling.commons.NotNothing
@@ -28,7 +29,7 @@ import io.gatling.core.session.el.ElMessages
 import io.gatling.core.stats.message.ResponseTimings
 import io.gatling.core.util.NameGen
 
-import com.typesafe.scalalogging.LazyLogging
+import com.typesafe.scalalogging.Logger
 import io.netty.channel.EventLoop
 
 private[gatling] object SessionPrivateAttributes {
@@ -54,6 +55,9 @@ final case class SessionAttribute(session: Session, key: String) {
 }
 
 object Session {
+  // here and not in the Session instances, that are copied on every update
+  private val logger: Logger = Logger(classOf[Session])
+
   val MarkAsFailedUpdate: Session => Session = _.markAsFailed
   val Identity: Session => Session = identity
   val NothingOnExit: Session => Unit = _ => ()
@@ -62,6 +66,14 @@ object Session {
   private[session] def durationName(counterName: String) = "duration." + counterName
   private[session] def sequenceName(counterName: String) = "sequence." + counterName
   private[session] def timesName(counterName: String) = "times." + counterName
+
+  /**
+   * The attribute names of a time based loop: an exitASAP loop evaluates its condition before every action it contains, so they're computed once per loop
+   */
+  private[core] final class TimeBasedLoopAttributes(counterName: String) {
+    val timestamp: String = timestampName(counterName)
+    val duration: String = durationName(counterName)
+  }
 
   def apply(
       scenario: String,
@@ -115,7 +127,7 @@ final case class Session(
     blockStack: List[Block],
     onExit: Session => Unit,
     eventLoop: EventLoop
-) extends LazyLogging {
+) {
   import Session._
 
   def apply(name: String): SessionAttribute = SessionAttribute(this, name)
@@ -125,6 +137,15 @@ final case class Session(
   def remove(key: String): Session = if (contains(key)) copy(attributes = attributes - key) else this
   def removeAll(keys: String*): Session = keys.foldLeft(this)(_ remove _)
   def contains(attributeKey: String): Boolean = attributes.contains(attributeKey)
+
+  /**
+   * For Gatling's own private attributes, read on the hot path of every request: `attributes.get(key).map(_.asInstanceOf[T])` allocates up to 2 Options that
+   * the JIT doesn't eliminate. The result must be null checked on the spot and never leak to user code.
+   *
+   * @return
+   *   the attribute, or null if it's undefined
+   */
+  private[gatling] def attributeOrNull[T >: Null](key: String): T = attributes.getOrElse(key, null).asInstanceOf[T]
 
   def reset: Session = {
     val newAttributes =
@@ -164,6 +185,10 @@ final case class Session(
   private[core] def loopDurationValue(counterName: String): Long = attributes(durationName(counterName)).asInstanceOf[Long]
 
   @SuppressWarnings(Array("org.wartremover.warts.PartialFunctionApply"))
+  private[core] def isWithinLoopDuration(loop: Session.TimeBasedLoopAttributes, nowMillis: Long): Boolean =
+    nowMillis - attributes(loop.timestamp).asInstanceOf[Long] <= attributes(loop.duration).asInstanceOf[Long]
+
+  @SuppressWarnings(Array("org.wartremover.warts.PartialFunctionApply"))
   private[core] def loopSequenceValue(counterName: String): IndexedSeq[Any] = attributes(sequenceName(counterName)).asInstanceOf[IndexedSeq[Any]]
 
   @SuppressWarnings(Array("org.wartremover.warts.PartialFunctionApply"))
@@ -171,17 +196,26 @@ final case class Session(
 
   @SuppressWarnings(Array("org.wartremover.warts.ListAppend"))
   private[gatling] def enterGroup(groupName: String, nowMillis: Long): Session = {
-    val groups = blockStack.collectFirst { case g: GroupBlock => g.groups } match {
-      case Some(l) => l :+ groupName
-      case _       => groupName :: Nil
+    val newGroups = groups match {
+      case Nil => groupName :: Nil
+      case l   => l :+ groupName
     }
-    copy(blockStack = GroupBlock(groups, nowMillis, 0, OK, forcedStatus = false) :: blockStack)
+    copy(blockStack = GroupBlock(newGroups, nowMillis, 0, OK, forcedStatus = false) :: blockStack)
   }
 
   private[core] def exitGroup(tail: List[Block]): Session = copy(blockStack = tail)
 
+  @tailrec
+  private def isInGroup(stack: List[Block]): Boolean =
+    stack match {
+      case Nil                  => false
+      case (_: GroupBlock) :: _ => true
+      case _ :: tail            => isInGroup(tail)
+    }
+
+  // called for every request: outside of a group, eg merely in a loop, there's nothing to update, so don't rebuild the block stack and copy the Session
   def logGroupRequestTimings(startTimestamp: Long, endTimestamp: Long): Session =
-    if (blockStack.isEmpty) {
+    if (!isInGroup(blockStack)) {
       this
     } else {
       val responseTime = ResponseTimings.responseTime(startTimestamp, endTimestamp)
@@ -191,8 +225,17 @@ final case class Session(
       })
     }
 
-  def groups: List[String] =
-    blockStack.collectFirst { case g: GroupBlock => g.groups }.getOrElse(Nil)
+  // read for every request, to log its stats: plain loop instead of collectFirst, that allocates an Iterator and an Option
+  def groups: List[String] = {
+    @tailrec
+    def groupsRec(stack: List[Block]): List[String] =
+      stack match {
+        case Nil                  => Nil
+        case (g: GroupBlock) :: _ => g.groups
+        case _ :: tail            => groupsRec(tail)
+      }
+    groupsRec(blockStack)
+  }
 
   private[core] def enterTryMax(counterName: String, loopAction: Action, times: Int) =
     copy(

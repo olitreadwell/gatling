@@ -124,13 +124,13 @@ private[gatling] object SloCode {
 
     def scope(scope: SloScope): Either[String, String] =
       scope match {
-        case SloScope.Requests              => Right("Slo" + call("requests"))
-        case SloScope.ForEachRequest        => Right("Slo" + call("forEachRequest"))
-        case SloScope.Request(groups, name) => Right("Slo" + call("request", path(groups ::: List(name))))
-        case SloScope.Group(groups)         => Right("Slo" + call("group", path(groups)))
-        case SloScope.ForEachGroup          => Right("Slo" + call("forEachGroup"))
+        case SloScope.Requests              => Right("slo" + call("requests"))
+        case SloScope.ForEachRequest        => Right("slo" + call("forEachRequest"))
+        case SloScope.Request(groups, name) => Right("slo" + call("request", path(groups ::: List(name))))
+        case SloScope.Group(groups)         => Right("slo" + call("group", path(groups)))
+        case SloScope.ForEachGroup          => Right("slo" + call("forEachGroup"))
         case SloScope.RequestOrGroup(parts) => Left(s"the DSL has no scope for a request or a group ${parts.mkString(" / ")}")
-        case other                          => Left(s"the DSL has no scope $other")
+        case other                          => Left(s"no assertion maps to the scope $other")
       }
 
     private def stat(stat: SloStat): String =
@@ -155,7 +155,7 @@ private[gatling] object SloCode {
         case SloMeasure.MeanPerSecond                  => Right(call("throughput"))
         case SloMeasure.Duration(s)                    => Right(call("duration") + stat(s))
         case SloMeasure.ActiveTime(s)                  => Right(call("activeTime") + stat(s))
-        case other                                     => Left(s"the DSL has no measure $other")
+        case other                                     => Left(s"no assertion maps to the measure $other")
       }
 
     def condition(condition: SloCondition): String =

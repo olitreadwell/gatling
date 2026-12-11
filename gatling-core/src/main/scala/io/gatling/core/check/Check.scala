@@ -26,8 +26,9 @@ import io.gatling.core.session.{ Expression, Session }
 object Check {
   type PreparedCache = ju.Map[Any, Any]
 
+  // sized so that it doesn't get resized for the handful of Preparers the checks of a response typically use
   def newPreparedCache: PreparedCache =
-    new ju.HashMap(2)
+    new ju.HashMap(4)
 
   def applyChecks[R](response: R, session: Session, checks: List[Check[R]]): (Session, Option[Failure]) = {
     val preparedCache: PreparedCache =
@@ -88,12 +89,14 @@ object Check {
     override def check(response: R, session: Session, preparedCache: Check.PreparedCache): Validation[CheckResult] =
       condition match {
         case Some(cond) =>
-          cond(response, session).flatMap { boolean =>
-            if (boolean) {
-              check0(response, session, preparedCache)
-            } else {
-              CheckResult.NoopCheckResultSuccess
-            }
+          cond(response, session) match {
+            case Success(boolean) =>
+              if (boolean) {
+                check0(response, session, preparedCache)
+              } else {
+                CheckResult.NoopCheckResultSuccess
+              }
+            case failure: Failure => failure
           }
         case _ => check0(response, session, preparedCache)
       }
@@ -128,18 +131,32 @@ object Check {
 
     private val unbuiltName: String = customName.getOrElse("Check")
 
-    protected def check0(response: R, session: Session, preparedCache: Check.PreparedCache): Validation[CheckResult] = {
-      def builtName(extractor: Extractor[P, X], validator: Validator[X]): String =
-        customName.getOrElse(s"${extractor.name}.${extractor.arity}.${validator.name}")
+    // only used in error messages
+    private def builtName(extractor: Extractor[P, X], validator: Validator[X]): String =
+      customName.getOrElse(s"${extractor.name}.${extractor.arity}.${validator.name}")
 
-      for {
-        extractor <- extractorExpression(session).mapFailure(message => s"$unbuiltName extractor resolution crashed: $message")
-        validator <- validatorExpression(session).mapFailure(message => s"$unbuiltName validator resolution crashed: $message")
-        prepared <- prepare(response, preparedCache).mapFailure(message => s"${builtName(extractor, validator)} preparation crashed: $message")
-        actual <- extractor(prepared).mapFailure(message => s"${builtName(extractor, validator)} extraction crashed: $message")
-        matched <- validator(actual, logActualValueInError).mapFailure(message => s"${builtName(extractor, validator)}, $message")
-      } yield new CheckResult(matched, saveAs)
-    }
+    // on the hot path of every response: plain pattern matching instead of a for comprehension, so no closure is allocated when the check passes
+    protected def check0(response: R, session: Session, preparedCache: Check.PreparedCache): Validation[CheckResult] =
+      extractorExpression(session) match {
+        case Success(extractor) =>
+          validatorExpression(session) match {
+            case Success(validator) =>
+              prepare(response, preparedCache) match {
+                case Success(prepared) =>
+                  extractor(prepared) match {
+                    case Success(actual) =>
+                      validator(actual, logActualValueInError) match {
+                        case Success(matched) => Success(new CheckResult(matched, saveAs))
+                        case Failure(message) => Failure(s"${builtName(extractor, validator)}, $message")
+                      }
+                    case Failure(message) => Failure(s"${builtName(extractor, validator)} extraction crashed: $message")
+                  }
+                case Failure(message) => Failure(s"${builtName(extractor, validator)} preparation crashed: $message")
+              }
+            case Failure(message) => Failure(s"$unbuiltName validator resolution crashed: $message")
+          }
+        case Failure(message) => Failure(s"$unbuiltName extractor resolution crashed: $message")
+      }
   }
 }
 
@@ -154,14 +171,15 @@ object CheckResult {
 }
 
 final case class CheckResult(extractedValue: Option[Any], saveAs: Option[String]) {
-  def update(session: Session): Session = {
-    val maybeUpdatedSession =
-      for {
-        s <- saveAs
-        v <- extractedValue
-      } yield session.set(s, v)
-    maybeUpdatedSession.getOrElse(session)
-  }
+  def update(session: Session): Session =
+    saveAs match {
+      case Some(key) =>
+        extractedValue match {
+          case Some(value) => session.set(key, value)
+          case _           => session
+        }
+      case _ => session
+    }
 }
 
 trait UntypedCheckIfMaker[C <: Check[_]] {

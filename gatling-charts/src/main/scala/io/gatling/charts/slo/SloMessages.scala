@@ -68,7 +68,7 @@ private[gatling] object SloMessages {
       case SloScope.Group(groups)         => s"group ${path(groups)}"
       case SloScope.ForEachGroup          => "each group"
       case SloScope.RequestOrGroup(parts) => path(parts)
-      // The DSL can't build the other scopes yet.
+      // Only the browser scopes are left: describe gives one line for them.
       case other => other.toString
     }
 
@@ -98,7 +98,7 @@ private[gatling] object SloMessages {
       case SloMeasure.Percent(SloStatus.Ok)  => "success ratio"
       case SloMeasure.Percent(SloStatus.All) => "percentage of all"
       case SloMeasure.MeanPerSecond          => "throughput"
-      // The DSL can't build the other measures yet.
+      // Only the Web Vitals are left, on the browser scopes: describe gives one line for them.
       case other => other.toString
     }
 
@@ -131,13 +131,24 @@ private[gatling] object SloMessages {
       case SloPeriod.EverySecond                               => s" in ${number(slo.requiredPercent)} % of the seconds"
     }
 
+  private def isBrowser(scope: SloScope): Boolean =
+    scope match {
+      case SloScope.BrowserSteps(_) | SloScope.BrowserWebVitals(_) | SloScope.BrowserApiCalls(_) => true
+      case _                                                                                     => false
+    }
+
   /** The SLO in a few words, for example `all requests: error ratio < 1 %`. */
   def describe(slo: Slo): String =
-    s"${scope(slo.scope)}: ${measure(slo.measure)} ${condition(slo.condition, unit(slo.measure))}${period(slo)}"
+    if (isBrowser(slo.scope)) {
+      "browser SLO"
+    } else {
+      s"${scope(slo.scope)}: ${measure(slo.measure)} ${condition(slo.condition, unit(slo.measure))}${period(slo)}"
+    }
 
   /** The actual value of a single scope, or the number of failing paths of a `forEach` scope. */
   def detail(result: SloResult): String =
     result match {
+      case SloResult.NotEvaluated(slo) if isBrowser(slo.scope)             => "browser SLOs are a Gatling Enterprise feature"
       case SloResult.NotEvaluated(_)                                       => "evaluated by Gatling Enterprise only"
       case SloResult.Unresolved(_, error)                                  => error
       case SloResult.Evaluated(slo, List(single)) if !isForEach(slo.scope) =>

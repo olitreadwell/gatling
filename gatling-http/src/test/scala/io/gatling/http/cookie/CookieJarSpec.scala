@@ -467,4 +467,63 @@ class CookieJarSpec extends AnyFlatSpecLike with Matchers {
 
     cookieStore.find("ALPHA", "sub.foo.com", None, None).map(_.value) shouldBe List("VALUE1")
   }
+
+  it should "keep the creation time, hence the position, of a cookie that gets replaced" in {
+    // https://datatracker.ietf.org/doc/html/rfc6265#section-5.3 step 11.3
+    val uri = Uri.create("http://foo.com")
+    val cookieStore = CookieJar.Empty
+      .add(uri, List(decode("ALPHA=VALUE1; Path=/")), 1000)
+      .add(uri, List(decode("BETA=VALUE2; Path=/")), 2000)
+      .add(uri, List(decode("ALPHA=VALUE3; Path=/")), 3000)
+
+    cookieStore.get(uri).map(cookie => cookie.name -> cookie.value) shouldBe List("ALPHA" -> "VALUE3", "BETA" -> "VALUE2")
+  }
+
+  it should "send the cookies with the longest paths first, then the oldest ones first, whatever the order they were stored in" in {
+    // https://datatracker.ietf.org/doc/html/rfc6265#section-5.4 step 2
+    val uri = Uri.create("http://foo.com/a/b/c")
+    val cookies = List(
+      "ROOT_NEW=1; Path=/" -> 5000L,
+      "DEEP_OLD=1; Path=/a/b" -> 1000L,
+      "ROOT_OLD=1; Path=/" -> 2000L,
+      "MID=1; Path=/a" -> 4000L,
+      "DEEP_NEW=1; Path=/a/c" -> 3000L,
+      "OTHER=1; Path=/z" -> 500L,
+      "ROOT_MID=1; Path=/" -> 2500L
+    )
+    val expected = List("DEEP_OLD", "MID", "ROOT_OLD", "ROOT_MID", "ROOT_NEW")
+
+    // every insertion order of a store this small would be too much, rotations are enough to exercise the sort
+    cookies.indices.foreach { rotation =>
+      val (end, start) = cookies.splitAt(rotation)
+      val cookieStore = (start ::: end).foldLeft(CookieJar.Empty) { case (jar, (cookie, creationTime)) =>
+        jar.add(uri, List(decode(cookie)), creationTime)
+      }
+      cookieStore.get(uri).map(_.name) shouldBe expected
+    }
+  }
+
+  it should "send cookies with paths of the same length that were created at the same time in a stable order" in {
+    val uri = Uri.create("http://foo.com/")
+    val cookieStore = CookieJar(uri, List(decode("ALPHA=1; Path=/"), decode("BETA=1; Path=/"), decode("GAMMA=1; Path=/")), 1000)
+
+    cookieStore.get(uri).map(_.name) shouldBe cookieStore.get(uri).map(_.name)
+    cookieStore.get(uri).map(_.name).sorted shouldBe List("ALPHA", "BETA", "GAMMA")
+  }
+
+  it should "consider the whole 127.0.0.0/8 range, and only it, as a secure context" in {
+    def secureCookieIsStored(host: String): Boolean = {
+      val uri = Uri.create(s"http://$host/")
+      CookieJar(uri, List(decode("cookie1=VALUE1; Path=/; Secure")), System.currentTimeMillis()).get(uri).nonEmpty
+    }
+
+    for (host <- Seq("127.0.0.1", "127.1.2.3", "127.255.255.255", "127.0.0.001")) {
+      withClue(host)(secureCookieIsStored(host) shouldBe true)
+    }
+    for (
+      host <- Seq("127.0.0", "127.0.0.", "127.0.0.1.", "127.0.0.1.2", "127..0.1", "127.0.0.1234", "127.0.0.a", "127.0.0.1.foo.com", "128.0.0.1", "1127.0.0.1")
+    ) {
+      withClue(host)(secureCookieIsStored(host) shouldBe false)
+    }
+  }
 }

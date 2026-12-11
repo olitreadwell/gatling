@@ -57,6 +57,17 @@ class SloMessagesSpec extends AnyFlatSpecLike with Matchers {
     SloMessages.failsRun(result) shouldBe false
   }
 
+  it should "describe a browser SLO as a Gatling Enterprise feature, without failing the run" in {
+    val lcp = Slo.wholeRun(
+      SloScope.BrowserWebVitals(BrowserFilter.All.copy(name = Some("Open cart"))),
+      SloMeasure.Vital(WebVital.Lcp, SloStat.Percentile(75)),
+      SloCondition.Lt(2500)
+    )
+    val result = SloResult.NotEvaluated(lcp)
+    SloMessages.consoleLines(result) shouldBe List("[N/A] browser SLO (browser SLOs are a Gatling Enterprise feature)")
+    SloMessages.failsRun(result) shouldBe false
+  }
+
   it should "describe the period of an SLO" in {
     SloMessages.describe(ErrorRatio.copy(period = SloPeriod.EveryMinute)) shouldBe "all requests: error ratio < 1 % in every minute"
     SloMessages.describe(ErrorRatio.copy(period = SloPeriod.EverySecond, requiredPercent = 99.5)) shouldBe

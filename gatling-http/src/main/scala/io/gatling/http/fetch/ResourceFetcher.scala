@@ -30,11 +30,13 @@ import io.gatling.http.client.uri.Uri
 import io.gatling.http.engine.tx.{ HttpTx, HttpTxExecutor }
 import io.gatling.http.protocol.HttpProtocol
 import io.gatling.http.request._
+import io.gatling.http.request.builder.Http
+import io.gatling.http.request.builder.RequestBuilder._
 import io.gatling.http.response._
 import io.gatling.http.util.HttpHelper._
 
 import com.typesafe.scalalogging.StrictLogging
-import io.netty.handler.codec.http.HttpResponseStatus
+import io.netty.handler.codec.http.{ HttpHeaderNames, HttpResponseStatus }
 
 private object ResourceFetcher extends StrictLogging {
   private def applyResourceFilters(resources: List[ConcurrentResource], filters: Option[Filters]): List[ConcurrentResource] =
@@ -42,24 +44,41 @@ private object ResourceFetcher extends StrictLogging {
       case Some(f) => f.filter(resources)
       case _       => resources
     }
+}
 
-  private def resourcesToRequests(
-      resources: List[ConcurrentResource],
-      session: Session,
-      httpCaches: HttpCaches,
-      httpProtocol: HttpProtocol,
-      throttled: Boolean,
-      configuration: GatlingConfiguration
-  ): List[HttpRequest] =
-    resources.flatMap {
-      _.toRequest(session, httpCaches, httpProtocol, throttled, configuration) match {
-        case Success(httpRequest) => httpRequest :: Nil
-        case Failure(m)           =>
-          // shouldn't happen, only static values
-          logger.error("Couldn't build request for embedded resource: " + m)
-          Nil
-      }
+/**
+ * The inferred resources' requests only differ by their uri, name and Accept header: build their expression and config once per protocol, and only resolve them
+ * against each virtual user's session.
+ */
+private final class ResourceRequestTemplates(httpCaches: HttpCaches, httpProtocol: HttpProtocol, configuration: GatlingConfiguration) {
+  private final class Template(acceptHeader: Expression[String], throttled: Boolean) {
+    // the uri and the name are placeholders, each resource's request is built with its own
+    private val (requestExpressionBuilder, requestConfig) =
+      new Http("inferred resource".expressionSuccess)
+        .get(Uri.create("http://localhost"))
+        .header(HttpHeaderNames.ACCEPT, acceptHeader)
+        // browsers fetch inferred resources (images, scripts, stylesheets...) in no-cors mode
+        .disableCors
+        .buildExpressionBuilderAndConfig(httpCaches, httpProtocol, throttled, configuration)
+
+    def build(resource: ConcurrentResource, session: Session): Validation[HttpRequest] = {
+      val requestName = httpProtocol.responsePart.inferredHtmlResourcesNaming(resource.uri)
+      requestExpressionBuilder.build(resource.referrerSession(session), resource.uri, requestName).map(HttpRequest(requestName, _, requestConfig))
     }
+  }
+
+  private lazy val css = new Template(AcceptCssHeaderValueExpression, throttled = false)
+  private lazy val throttledCss = new Template(AcceptCssHeaderValueExpression, throttled = true)
+  private lazy val basic = new Template(AcceptAllHeaderValueExpression, throttled = false)
+  private lazy val throttledBasic = new Template(AcceptAllHeaderValueExpression, throttled = true)
+
+  def build(resource: ConcurrentResource, session: Session, throttled: Boolean): Validation[HttpRequest] = {
+    val template = resource match {
+      case _: CssResource   => if (throttled) throttledCss else css
+      case _: BasicResource => if (throttled) throttledBasic else basic
+    }
+    template.build(resource, session)
+  }
 }
 
 private[http] final class ResourceFetcher(
@@ -70,23 +89,35 @@ private[http] final class ResourceFetcher(
 ) extends StrictLogging {
   import ResourceFetcher._
 
+  private val requestTemplates = new ResourceRequestTemplates(httpCaches, httpProtocol, coreComponents.configuration)
+
+  private def resourcesToRequests(resources: List[ConcurrentResource], session: Session, throttled: Boolean): List[HttpRequest] =
+    resources.flatMap { resource =>
+      requestTemplates.build(resource, session, throttled) match {
+        case Success(httpRequest) => httpRequest :: Nil
+        case Failure(m)           =>
+          // shouldn't happen, only static values
+          logger.error("Couldn't build request for embedded resource: " + m)
+          Nil
+      }
+    }
+
   private def inferPageResources(request: Request, response: Response, session: Session, throttled: Boolean): List[HttpRequest] = {
     val htmlDocumentUri = request.getUri
 
-    def inferredResourcesRequests(): List[HttpRequest] = {
+    def inferredResources(): List[ConcurrentResource] = {
       val inferred = new HtmlParser().getEmbeddedResources(htmlDocumentUri, response.body.chars)
-      val filtered = applyResourceFilters(inferred, httpProtocol.responsePart.htmlResourcesInferringFilters)
-      resourcesToRequests(filtered, session, httpCaches, httpProtocol, throttled, coreComponents.configuration)
+      applyResourceFilters(inferred, httpProtocol.responsePart.htmlResourcesInferringFilters)
     }
 
-    response.status match {
+    val resources = response.status match {
       case HttpResponseStatus.OK =>
         response.lastModifiedOrEtag(httpProtocol) match {
           case Some(lastModifiedOrEtag) =>
-            httpCaches.computeInferredResourcesIfAbsent(httpProtocol, htmlDocumentUri, lastModifiedOrEtag, () => inferredResourcesRequests())
+            httpCaches.computeInferredResourcesIfAbsent(httpProtocol, htmlDocumentUri, lastModifiedOrEtag, () => inferredResources())
           case _ =>
             // don't cache
-            inferredResourcesRequests()
+            inferredResources()
         }
 
       case HttpResponseStatus.NOT_MODIFIED =>
@@ -95,11 +126,13 @@ private[http] final class ResourceFetcher(
           case null =>
             logger.info(s"Got a 304 for $htmlDocumentUri but could not find a cache entry, probably because capacity is exceeded?!")
             Nil
-          case inferredPageResources => inferredPageResources.requests
+          case inferredPageResources => inferredPageResources.resources
         }
 
       case _ => Nil
     }
+
+    resourcesToRequests(resources, session, throttled)
   }
 
   def cssFetched(
@@ -111,15 +144,14 @@ private[http] final class ResourceFetcher(
       session: Session,
       throttled: Boolean
   ): List[HttpRequest] = {
-    def parseCssResources(): List[HttpRequest] = {
+    def parseCssResources(): List[ConcurrentResource] = {
       val computer = CssParser.extractResources(_: Uri, content, referrerPolicy)
       val inferred = httpCaches.computeCssResourcesIfAbsent(uri, computer)
-      val filtered = ResourceFetcher.applyResourceFilters(inferred, httpProtocol.responsePart.htmlResourcesInferringFilters)
-      ResourceFetcher.resourcesToRequests(filtered, session, httpCaches, httpProtocol, throttled, coreComponents.configuration)
+      ResourceFetcher.applyResourceFilters(inferred, httpProtocol.responsePart.htmlResourcesInferringFilters)
     }
 
     // this css might contain some resources
-    responseStatus match {
+    val resources = responseStatus match {
       case HttpResponseStatus.OK =>
         maybeLastModifiedOrEtag match {
           case Some(lastModifiedOrEtag) =>
@@ -144,10 +176,12 @@ private[http] final class ResourceFetcher(
           case null =>
             logger.warn(s"Got a 304 for $uri but could not find cache entry. Cache max capacity reached?")
             Nil
-          case inferredPageResources => inferredPageResources.requests
+          case inferredPageResources => inferredPageResources.resources
         }
       case _ => Nil
     }
+
+    resourcesToRequests(resources, session, throttled)
   }
 
   private def buildExplicitResources(resources: List[HttpRequestDef], session: Session): List[HttpRequest] = resources.flatMap { resource =>
@@ -212,8 +246,9 @@ private[http] final class ResourceFetcher(
   def newResourceAggregatorForCachedPage(tx: HttpTx): Option[ResourceAggregator] = {
     val inferredResources =
       httpCaches.getCachedInferredResources(tx.request.requestConfig.httpProtocol, tx.request.clientRequest.getUri) match {
-        case null      => Nil
-        case resources => resources.requests
+        case null                  => Nil
+        case inferredPageResources =>
+          resourcesToRequests(inferredPageResources.resources, tx.session, tx.request.requestConfig.throttled)
       }
     resourceAggregator(tx, inferredResources)
   }

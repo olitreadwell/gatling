@@ -42,7 +42,7 @@ object WsConnectingState extends StrictLogging {
     //
     // [e]
     logger.debug(s"Connecting to ${connectRequest.getUri}")
-    val userSslContexts = SslContextSupport.sslContexts(session)
+    val userSslContexts = SslContextSupport.sslContextsOrNull(session)
     NextWsState(
       state = new WsConnectingState(fsm, session, next, clock.nowMillis, remainingReconnects),
       () =>
@@ -59,8 +59,7 @@ object WsConnectingState extends StrictLogging {
 }
 
 final case class WsConnectingState(fsm: WsFsm, session: Session, next: Either[Action, SendFrame], connectStart: Long, remainingReconnects: Int)
-    extends WsState(fsm)
-    with StrictLogging {
+    extends WsState(fsm) {
   import fsm._
 
   override def onWebSocketConnected(webSocket: WebSocket, cookies: List[Cookie], connectEnd: Long): NextWsState = {

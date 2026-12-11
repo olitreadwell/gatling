@@ -18,6 +18,7 @@ package io.gatling.jms.action
 
 import io.gatling.commons.stats.KO
 import io.gatling.commons.util.Clock
+import io.gatling.commons.util.Throwables._
 import io.gatling.commons.validation._
 import io.gatling.core.action._
 import io.gatling.core.actor.ActorRef
@@ -77,33 +78,61 @@ final class RequestReply(
     } yield {
       val tracker = jmsConnection.tracker(resolvedTrackerDestination, resolvedSelector, protocol.listenerThreadCount, messageMatcher)
 
+      def messageSent(matchId: String, sent: Long, registeredAfterSend: Boolean): JmsTracker.Command.MessageSent =
+        JmsTracker.Command.MessageSent(
+          matchId,
+          sent,
+          replyTimeoutInMs,
+          attributes.checks,
+          attributes.postChecks,
+          session,
+          next,
+          requestName,
+          registeredAfterSend
+        )
+
+      // the send timestamp, also when the matchId is only known after the send
+      var sent = 0L
+      // registered before the send, when the matchId is known beforehand, so the reply can't come first
+      var registered: JmsTracker.Command.MessageSent = null
+
       new Around(
         before = () => {
           if (logger.underlying.isDebugEnabled) {
             logMessage(s"Message sent matchId=$matchId", message)
           }
 
+          sent = clock.nowMillis
           // [e]
           //
           // [e]
 
           if (matchId != null) {
-            tracker ! JmsTracker.Command
-              .MessageSent(matchId, clock.nowMillis, replyTimeoutInMs, attributes.checks, attributes.postChecks, session, next, requestName)
+            registered = messageSent(matchId, sent, registeredAfterSend = false)
+            tracker ! registered
           }
         },
         after = () =>
           if (matchId == null) {
             requestMatchId(message).flatMap(id => if (id != null) id.success else "Failed to get a matchId to track".failure) match {
               case Success(updatedMatchId) =>
-                tracker ! JmsTracker.Command
-                  .MessageSent(updatedMatchId, clock.nowMillis, replyTimeoutInMs, attributes.checks, attributes.postChecks, session, next, requestName)
+                tracker ! messageSent(updatedMatchId, sent, registeredAfterSend = true)
               case Failure(error) =>
-                val now = clock.nowMillis
-                statsEngine.logResponse(session.scenario, session.groups, requestName, now, now, KO, None, Some(error))
+                statsEngine.logResponse(session.scenario, session.groups, requestName, sent, clock.nowMillis, KO, None, Some(error))
                 next ! session.markAsFailed
             }
+          },
+        onSendFailure = e => {
+          logger.debug(s"Failed to send message $requestName", e)
+          val error = s"Failed to send message: ${e.detailedMessage}"
+          if (registered != null) {
+            // let the tracker fail it, so it can't also time out
+            tracker ! JmsTracker.Command.SendFailed(registered, clock.nowMillis, error)
+          } else {
+            statsEngine.logResponse(session.scenario, session.groups, requestName, sent, clock.nowMillis, KO, None, Some(error))
+            next ! session.markAsFailed
           }
+        }
       )
     }
 }

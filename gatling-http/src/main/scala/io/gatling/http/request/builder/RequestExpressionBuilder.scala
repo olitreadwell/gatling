@@ -210,7 +210,7 @@ abstract class RequestExpressionBuilder(
     staticHeaders.foreach { case (key, value) => requestBuilder.addHeader(key, value) }
     if (addRefererHeader) {
       // the Referer and Origin headers are computed from it when the request is built, as they depend on the referrer policy
-      RefererHandling.getStoredReferrer(session).foreach(requestBuilder.setReferrer)
+      requestBuilder.setReferrer(RefererHandling.storedReferrerOrNull(session))
     }
     if (dynamicHeaders.isEmpty) {
       Validation.unit
@@ -244,7 +244,7 @@ abstract class RequestExpressionBuilder(
   private val hasLocalAddresses = httpProtocol.enginePart.localAddresses.nonEmpty
   private def configureLocalAddress(session: Session, requestBuilder: ClientRequestBuilder): Unit =
     if (hasLocalAddresses) {
-      LocalAddressSupport.localAddresses(session).foreach(requestBuilder.setLocalAddresses)
+      requestBuilder.setLocalAddresses(LocalAddressSupport.localAddressesOrNull(session))
     }
 
   private val signatureCalculators: List[(Request, Session) => Validation[Request]] =
@@ -276,27 +276,38 @@ abstract class RequestExpressionBuilder(
         for {
           uri <- buildURI(session)
           requestName <- commonAttributes.requestName(session)
-          method <- commonAttributes.method(session)
-          nameResolver <- httpCaches.nameResolver(session) // note: DNS cache is supposed to be set early
-
-          requestBuilder = {
-            val rb = new ClientRequestBuilder(requestName, method, uri, nameResolver)
-              .setDefaultCharset(charset)
-              .setAutoOrigin(httpProtocol.requestPart.autoOrigin)
-
-            configureRequestTimeout(rb)
-            configureLocalAddress(session, rb)
-            configureSignatureCalculator(session, rb)
-            rb
-          }
-
-          _ <- configureProxy(session, requestBuilder)
-          _ <- configureHeaders(session, requestBuilder)
-          // resolved once the headers are, as it depends on the Origin header
-          includeCredentials = cors.forall(Cors.includeCredentials(_, requestBuilder.getHeaders, uri))
-          _ = if (includeCredentials) configureCookies(session, requestBuilder)
-          _ <- configureRealm(session, requestBuilder, includeCredentials)
-          _ <- configureProtocolSpecific(session, requestBuilder)
-        } yield requestBuilder.build
+          request <- buildRequest(session, uri, requestName)
+        } yield request
       }
+
+  /**
+   * Build a request with this builder's attributes, except for its uri and name, e.g. for the inferred resources, that only differ by those
+   */
+  private[http] def build(session: Session, uri: Uri, requestName: String): Validation[Request] =
+    safely(BuildRequestErrorMapper)(buildRequest(session, uri, requestName))
+
+  private def buildRequest(session: Session, uri: Uri, requestName: String): Validation[Request] =
+    for {
+      method <- commonAttributes.method(session)
+      nameResolver <- httpCaches.nameResolver(session) // note: DNS cache is supposed to be set early
+
+      requestBuilder = {
+        val rb = new ClientRequestBuilder(requestName, method, uri, nameResolver)
+          .setDefaultCharset(charset)
+          .setAutoOrigin(httpProtocol.requestPart.autoOrigin)
+
+        configureRequestTimeout(rb)
+        configureLocalAddress(session, rb)
+        configureSignatureCalculator(session, rb)
+        rb
+      }
+
+      _ <- configureProxy(session, requestBuilder)
+      _ <- configureHeaders(session, requestBuilder)
+      // resolved once the headers are, as it depends on the Origin header
+      includeCredentials = cors.forall(Cors.includeCredentials(_, requestBuilder.getHeaders, uri))
+      _ = if (includeCredentials) configureCookies(session, requestBuilder)
+      _ <- configureRealm(session, requestBuilder, includeCredentials)
+      _ <- configureProtocolSpecific(session, requestBuilder)
+    } yield requestBuilder.build
 }
